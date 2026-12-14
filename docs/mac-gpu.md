@@ -144,23 +144,40 @@ Android, backboardd stops asking for `inplace_copy_lph`. Format 546 (`RGB10_420_
 to the refused-pass YCbCr form (`metal2vulkan/0043`). ikernel's own descriptors must sit in the
 private range (`fileport::kPrivate`): a low one is a guest's to take.
 
+**The screen in the window.** gpu-host on the Mac draws each present into a `CAMetalLayer` of
+its own (reims-vgpu's `rvg_macos_set_metal_layer`, patch `reims-vgpu/0026`, which draws into a
+layer the host gives with no application or run loop of the library's) inside a Core Animation
+context (`gpu/host/display_out_mac.mm`). The app learns the context's ID over `display.sock` and
+shows it through a `CALayerHost` over the panel's image: the window server composites the GPU's
+frames, with no copy back through the VM, no 30 fps panel cap and no 14 MB frames over vsock.
+gpu-host tells the app whether the layer has the guest's picture (`IDLV`; else the panel's image
+shows), the app tells gpu-host whether its window is on screen (`IDSH`; else presents fall back
+to the panel link). `CAContext`/`CALayerHost` are private QuartzCore classes, the pattern
+Chromium's GPU process uses. Checked: page swipes drawn in the window from the layer while the
+panel link carried 2 frames.
+
+**Each process's own blocks.** The region and the surface RAM are 1 GiB huge pages, which cannot
+be split into grants, so every process first mapped both whole. ikernel now maps them through
+`/dev/mem` by guest-physical address: each block the host grants, unmapped on free, and each
+surface on its own, as over Unix. The VM's kernel is built without `CONFIG_STRICT_DEVMEM` for
+that; only root (ikernel) opens `/dev/mem`. ikernel logs which way it maps.
+
 **Open:**
 
-- **Showing frames.** The panel reads the screen as today (about 60 fps, enough);
-  `kPresent` to a Mac window (CAMetalLayer) does not exist yet.
 - Camera: a few compute kernels are still refused (`StyleEngine::Apply`, …), as on lavapipe.
 - A movie under `~/Desktop`, `~/Documents` or `~/Downloads` needs the app's folder permission:
   macOS asks once, and until it is answered the read waits and the preview stays black.
 - Videos record and save but do not play, as in the VZ mode (`KNOWN-ISSUES.md`: no hardware
   video encoder). reims-vgpu's paravirtual VideoToolbox over the Mac's encoder would be the way.
-- One huge page for all clients: no per-process isolation of the region; gpu-host trusts the VM
-  to name its own RAM (loopback TCP or the VM's own socket). Both are spike shortcuts.
+- gpu-host trusts the VM to name its own RAM (loopback TCP or the VM's own socket).
 - The GPU mode is 2 GiB more memory (the huge pages) and ~53 MB more app (`Resources/gpu`);
   libkrun (Apache-2.0), Mesa (MIT) and their libraries' licenses are listed in the bundle's
   `LICENSES.txt`.
-- **The VMM.** libkrun with our patch carries it now. The patch is small and could go
-  upstream; libkrun's `main` (2.0, a builder API) would need it ported. A VMM of our own stays
-  the fallback, at the cost of virtio block, net, console and vsock of our own.
+- **The VMM.** libkrun with our patch carries it now (`spikes/mac-gpu/libkrun/0001`, on
+  `stable-1.19.x`). The same feature ported to libkrun's `main` (2.0, a builder API) is ready to
+  send upstream: `spikes/mac-gpu/libkrun/main/0001`, `VmmBuilder::guest_ram_fd`; it builds, its
+  tests and clippy pass and its C header is the generated one, but no VM has booted on `main` yet
+  and it has not been sent. A VMM of our own stays the fallback.
 
 ## Sources
 
