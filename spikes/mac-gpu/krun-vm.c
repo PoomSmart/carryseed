@@ -83,8 +83,18 @@ int main(int argc, char** argv) {
   snprintf(sock, sizeof sock, "%s/gpu.sock", dir);
   snprintf(ram_path, sizeof ram_path, "/dev/fd/%d", ram);
   unlink(sock);
+  // With CARRYSEED_DISPLAY=SOCKET gpu-host draws the screen into a layer of its own, which the
+  // app shows in its window (gpu/host/display_out_mac.mm); CARRYSEED_MODE=WxH is its size.
+  const char* display = getenv("CARRYSEED_DISPLAY");
+  const char* mode = getenv("CARRYSEED_MODE");
   char* host_argv[] = {(char*)gpu_host, "--unix", sock, "--guest-ram", ram_path,
-                       "--guest-ram-base", RAM_BASE, NULL};
+                       "--guest-ram-base", RAM_BASE, NULL, NULL, NULL, NULL, NULL};
+  if (display && *display) {
+    host_argv[7] = "--display";
+    host_argv[8] = (char*)display;
+    host_argv[9] = "--mode";
+    host_argv[10] = (char*)(mode && *mode ? mode : "1170x2532");
+  }
   pid_t host;
   if ((errno = posix_spawn(&host, gpu_host, NULL, NULL, host_argv, environ)) != 0) {
     perror("krun-vm: gpu-host");

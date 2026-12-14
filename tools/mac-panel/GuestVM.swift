@@ -53,6 +53,18 @@ private func loopbackListener() throws -> (Int32, UInt16) {
     return (listener, UInt16(bigEndian: address.sin_port))
 }
 
+// The socket gpu-host shows the screen through in the GPU mode (gpu/host/display_out_mac.mm),
+// while the VM runs; nil otherwise.
+final class HostDisplaySocket: @unchecked Sendable {
+    static let shared = HostDisplaySocket()
+    private let lock = NSLock()
+    private var value: String?
+    var path: String? {
+        get { lock.lock(); defer { lock.unlock() }; return value }
+        set { lock.lock(); value = newValue; lock.unlock() }
+    }
+}
+
 func connectUnix(_ path: String) -> Int32? {
     var address = sockaddr_un()
     address.sun_family = sa_family_t(AF_UNIX)
@@ -394,6 +406,9 @@ private final class GPUBoot {
             // The guest's network: gvproxy's NAT, where the bundle has it (bundle-gpu.sh).
             let gvproxy = bin.appendingPathComponent("gvproxy")
             env["CARRYSEED_GVPROXY"] = FileManager.default.isExecutableFile(atPath: gvproxy.path) ? gvproxy.path : nil
+            // The screen straight from gpu-host's layer into the window (main.swift's HostDisplay).
+            env["CARRYSEED_DISPLAY"] = "\(sockets)/display.sock"
+            env["CARRYSEED_MODE"] = "1170x2532"
             vm.environment = env
             vm.executableURL = bin.appendingPathComponent("krun-vm")
             // Two 1 GiB huge pages (the GPU region, the surface RAM) come out of the guest's RAM.
@@ -426,6 +441,7 @@ private final class GPUBoot {
             }
             if vm.isRunning && !stopRequested {
                 for bridge in bridges { bridge.forward = "\(sockets)/\(bridge.guestPort).sock" }
+                HostDisplaySocket.shared.path = "\(sockets)/display.sock"
                 ready()
             }
             // The first event wins: the VM's exit, or a stop.
@@ -433,6 +449,7 @@ private final class GPUBoot {
         } catch { failure = error.localizedDescription }
 
         bridges.forEach { $0.forward = nil }
+        HostDisplaySocket.shared.path = nil
         if vm.isRunning {
             // The guest's own shutdown (vm/init: port 27044), then krun-vm's end.
             let shutdown = "\(sockets)/27044.sock"

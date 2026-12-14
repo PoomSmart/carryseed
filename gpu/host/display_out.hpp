@@ -12,7 +12,37 @@
 // run as the app's user carries the packets: `relay` is its command line, to which the number
 // of the inherited socket is appended.
 #pragma once
-#ifndef __ANDROID__
+#if defined(__APPLE__)
+// On the Mac (the GPU mode's gpu-host beside a VM) the window is a CAMetalLayer of this process's
+// own, in a Core Animation context the app shows in its window (display_out_mac.mm): the library
+// draws each present into the layer, and the window server composites it, with no copy and no
+// buffer crossing. `relay` is a Unix socket path this process listens on for the app: it tells the
+// app the context's ID and whether the layer shows the guest's picture, and the app tells it
+// whether its window is on screen.
+#include <stdint.h>
+
+#include <memory>
+#include <string>
+
+class DisplayOut {
+ public:
+  explicit DisplayOut(void (*say)(const char* fmt, ...));
+  ~DisplayOut();
+  bool start(uint32_t width, uint32_t height, const std::string& socket_path);
+  void* window() const;  // the CAMetalLayer
+  uint32_t width() const { return width_; }
+  uint32_t height() const { return height_; }
+  bool showing();
+  void note_presented();
+  // Whether the layer has the guest's picture (presents drawn), else the app shows its own.
+  void set_live(bool live);
+
+ private:
+  struct Impl;
+  std::unique_ptr<Impl> impl_;
+  uint32_t width_ = 0, height_ = 0;
+};
+#elif !defined(__ANDROID__)
 // Elsewhere (a Linux VM, Docker) nothing takes the host's pictures: no display, and ikernel shows
 // each surface's pages itself (kPresent answers kIOReturnUnsupported).
 #include <stdint.h>

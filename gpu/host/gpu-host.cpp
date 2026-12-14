@@ -512,6 +512,9 @@ bool tcp() { return guest_ram >= 0; }
 class Host {
  public:
   // Publish only a fully initialized device. Other connections can arrive before Hello.
+  // The display the device made at the guest's hello shows (--display), where there is one.
+  void set_display(DisplayOut* display) { pending_display_ = display; }
+
   bool hello(uint64_t phys, uint64_t surface_phys) {
     std::lock_guard<std::mutex> hold(start_lock_);
     if (region_phys_) return phys == region_phys_ && started.load();
@@ -522,7 +525,7 @@ class Host {
     void* surfaces = surface_phys ? guest_page(surface_phys) : nullptr;
     // The library may retain the mappings until exit, even after a failed start.
     region_phys_ = phys;
-    if (!start(nullptr, 0, at, surfaces)) return false;
+    if (!start(pending_display_, 0, at, surfaces)) return false;
     started.store(true);
     return true;
   }
@@ -593,6 +596,8 @@ class Host {
       window.mode_height = static_cast<uint16_t>(display->height());
 #ifdef __ANDROID__
       rvg_android_set_native_window(display->window());
+#elif defined(__APPLE__)
+      rvg_macos_set_metal_layer(display->window());
 #endif
       config.window = &window;
     }
@@ -3204,6 +3209,9 @@ class Host {
     *copied = 0;
     if (!display_out_) return kIOReturnUnsupported;
     if (surface == 0 || !display_out_->showing()) {
+#ifdef __APPLE__
+      if (surface == 0) display_out_->set_live(false);
+#endif
       present_none(surface == 0 ? nullptr : "the app shows nothing");
       return surface == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
     }
@@ -3216,6 +3224,10 @@ class Host {
                            [&] { return pending->second != CopyState::kPending; });
     const CopyState state = pending->second;
     copies_.erase(pending);
+#ifdef __APPLE__
+    // The app shows the layer while it has the guest's picture, else the panel's.
+    if (state != CopyState::kPending) display_out_->set_live(state == CopyState::kDrawn);
+#endif
     if (state == CopyState::kRefused) return kIOReturnUnsupported;
     const bool drawn = state == CopyState::kDrawn;
     if (drawn)
@@ -3337,6 +3349,7 @@ class Host {
   }
 
   std::mutex start_lock_;
+  DisplayOut* pending_display_ = nullptr;
   uint64_t region_phys_ = 0;
   RvgGraphicsDevice* device_ = nullptr;
   volatile uint8_t* region_ = nullptr;
@@ -3678,6 +3691,10 @@ int main(int argc, char** argv) {
   threads::install();
   static Host host;
   static DisplayOut display(say);
+#ifdef __APPLE__
+  // Beside a VM the device is made at the guest's hello: the display is ready before it.
+  if (tcp() && relay && display.start(mode_width, mode_height, relay)) host.set_display(&display);
+#endif
   if (!tcp()) {
     if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
     if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;

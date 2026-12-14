@@ -1,0 +1,439 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Mon, 14 Dec 2026 12:03:29 -0800
+Subject: [PATCH] window: draw into a CAMetalLayer the host gives on macOS
+
+rvg_macos_set_metal_layer gives the library a layer for the next display's
+window, as rvg_android_set_native_window gives a window on Android: the
+render thread draws into it with no application, window or main run loop of
+the library's, laid out a pixel a point in the layer's drawable size, and
+each present drawn posts the copy notice Android's host waits for.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+Signed-off-by: Everett <everettjf@live.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h      |   6 +
+ crates/reims-vgpu-c/src/window.rs             |  29 ++++
+ crates/reims-vgpu-graphics/src/device.rs      |   2 +-
+ crates/reims-vgpu-window/src/lib.rs           |   4 +
+ crates/reims-vgpu-window/src/native.rs        |   2 +
+ crates/reims-vgpu-window/src/native/macos.rs  |  26 +++-
+ .../src/native/macos/given.rs                 | 126 ++++++++++++++++++
+ .../src/native/macos/render.rs                |   6 +-
+ crates/reims-vgpu-window/src/told.rs          |  12 +-
+ crates/reims-vgpu/src/graphics.rs             |  11 +-
+ crates/reims-vgpu/src/lib.rs                  |   5 +
+ 11 files changed, 221 insertions(+), 8 deletions(-)
+ create mode 100644 crates/reims-vgpu-window/src/native/macos/given.rs
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 51a83c0a225401b62ba6bb4aaf9cf6714fd8b858..59529d1dfda8dac0344f4bffff73e79adcc67ddb 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -788,6 +788,12 @@ const char *rvg_status_message(RvgStatus status);
+ // `a_native_window` is NULL or a live ANativeWindow.
+ void rvg_android_set_native_window(void *a_native_window);
+ 
++/* On macOS, gives the library a CAMetalLayer (void *) that the display of the next device made
++ * with a `window` draws into, in place of a window of its own: no application, window or main run
++ * loop. The image is laid out in the layer's drawableSize at this call, a pixel a point. NULL
++ * gives none; elsewhere it does nothing. */
++void rvg_macos_set_metal_layer(void *ca_metal_layer);
++
+ /* Switch the active Android display to a live ANativeWindow of the same size.
+  * Call outside the render thread. True means the old swapchain and Vulkan surface
+  * have been destroyed and the old reader may be deleted. Keep the new reader
+diff --git a/crates/reims-vgpu-c/src/window.rs b/crates/reims-vgpu-c/src/window.rs
+index cd5cea0b5bb22aead9486c5cedd04bed9b763bfa..f05404a66ea40b7c0cfcd16f21240c92dd3561ca 100644
+--- a/crates/reims-vgpu-c/src/window.rs
++++ b/crates/reims-vgpu-c/src/window.rs
+@@ -357,6 +357,35 @@ pub unsafe extern "C" fn rvg_android_set_native_window(a_native_window: *mut c_v
+     })
+ }
+ 
++/// The host's `CAMetalLayer` off macOS: nothing is taken of it.
++///
++/// # Safety
++/// None: `layer` is not read.
++#[cfg(not(target_os = "macos"))]
++unsafe fn set_metal_layer(_layer: *mut c_void) {}
++#[cfg(target_os = "macos")]
++use reims_vgpu::set_macos_metal_layer as set_metal_layer;
++
++/// On macOS, gives the library a CAMetalLayer the device's display is drawn into, in place of a
++/// window of the library's own: the window of a device made with RvgGraphicsDeviceConfig's
++/// `window` is then this layer, as on Android rvg_android_set_native_window's. The host calls it
++/// before rvg_graphics_device_create, from any thread; the library retains the layer and sets it
++/// up (BGRA8, sRGB, opaque). The display's image is laid out in the layer's drawableSize as it was
++/// at this call, a pixel a point, which is also the one screen the host reports. The library opens
++/// no application or window and needs no main run loop: its thread reims-vgpu.window draws into
++/// the layer over VK_EXT_metal_surface. The layer takes no input. NULL gives none. On any other OS
++/// it does nothing. Calls back: never.
++///
++/// # Safety
++/// `ca_metal_layer` is NULL or a live CAMetalLayer.
++#[unsafe(no_mangle)]
++pub unsafe extern "C" fn rvg_macos_set_metal_layer(ca_metal_layer: *mut c_void) {
++    ffi::export(|| {
++        // SAFETY: the caller's contract.
++        unsafe { set_metal_layer(ca_metal_layer) };
++    })
++}
++
+ /// Replaces the active Android display's native window on its render thread. A true
+ /// result means the old swapchain and Vulkan surface are gone. The host keeps the
+ /// new reader alive while in use. On other hosts or without an active display,
+diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
+index 281774ea9d94f782ac9b7e2fc4ee6fdf0673c678..2a7fbd438c2cb7aae5e42c3f56851642a19610d6 100644
+--- a/crates/reims-vgpu-graphics/src/device.rs
++++ b/crates/reims-vgpu-graphics/src/device.rs
+@@ -2856,7 +2856,7 @@ impl<'a> QueueClaim<'a> {
+ impl CompleteAnswer {
+     /// Android's host can release this source early only after a window draw has read it.
+     /// The control-ring sequence number identifies the present even across a host timeout.
+-    #[cfg(target_os = "android")]
++    #[cfg(any(target_os = "android", target_os = "macos"))]
+     pub fn android_copy_notice(&self) -> Box<dyn FnOnce() + Send> {
+         let shared = self.shared.clone();
+         let epoch = self.epoch;
+diff --git a/crates/reims-vgpu-window/src/lib.rs b/crates/reims-vgpu-window/src/lib.rs
+index d084e8964a5d4d5a603cdbcb1f03f8e13174bc18..a81b46798d1de567f72113e62b262265e91f637b 100644
+--- a/crates/reims-vgpu-window/src/lib.rs
++++ b/crates/reims-vgpu-window/src/lib.rs
+@@ -90,6 +90,10 @@ pub use native::replace_native_window;
+ /// (`native/android.rs`).
+ #[cfg(target_os = "android")]
+ pub use native::set_native_window;
++/// On macOS, the host's `CAMetalLayer`, which the window of the next display draws into
++/// (`native/macos/given.rs`).
++#[cfg(target_os = "macos")]
++pub use native::{metal_layer_given, set_metal_layer};
+ pub use present::{Drawn, Presenter, VulkanTarget, WindowSystem};
+ pub use screens::HostScreen;
+ 
+diff --git a/crates/reims-vgpu-window/src/native.rs b/crates/reims-vgpu-window/src/native.rs
+index 29a6cc72cb6bc4dec93e7bf911aceed2261c5f37..7eff56f286a49c2301ded2edfe101eccb6e48c94 100644
+--- a/crates/reims-vgpu-window/src/native.rs
++++ b/crates/reims-vgpu-window/src/native.rs
+@@ -41,6 +41,8 @@ pub(crate) use android::{
+ };
+ #[cfg(target_os = "android")]
+ pub use android::{replace_native_window, set_native_window};
++#[cfg(target_os = "macos")]
++pub use macos::given::{on as metal_layer_given, set_metal_layer};
+ #[cfg(all(target_os = "macos", feature = "macos-sdl"))]
+ pub(crate) use macos::sdl as sdl_os;
+ #[cfg(target_os = "macos")]
+diff --git a/crates/reims-vgpu-window/src/native/macos.rs b/crates/reims-vgpu-window/src/native/macos.rs
+index fc0944a0a56c4598e3a1cb6d4c67be3e1bd3f56c..a871d1f12f31a28c594bc6fedc441c3dcf37f2e3 100644
+--- a/crates/reims-vgpu-window/src/native/macos.rs
++++ b/crates/reims-vgpu-window/src/native/macos.rs
+@@ -19,6 +19,7 @@
+ mod alert;
+ mod app;
+ mod cursor;
++pub(crate) mod given;
+ mod input;
+ mod iso;
+ mod main_thread;
+@@ -43,7 +44,6 @@ use reims_vgpu_vulkan::core::platform::os::{Clock as _, MonoTime};
+ use reims_vgpu_vulkan::os::OsClock;
+ 
+ pub(crate) use self::iso::is_iso_keyboard;
+-pub(crate) use self::screens::host_screens;
+ pub(crate) use render::Surface;
+ 
+ use crate::env::WindowImpl;
+@@ -63,6 +63,9 @@ fn sdl_windows() -> bool {
+ /// Starts `window`'s render thread and, once per process, the application, and posts the
+ /// window's opening to the main thread.
+ pub(crate) fn open(window: &Arc<Window>) {
++    if given::on() {
++        return given::open(window);
++    }
+     render::start(Arc::clone(window));
+     app::start();
+     let window = Arc::downgrade(window);
+@@ -80,6 +83,9 @@ pub(crate) fn open(window: &Arc<Window>) {
+ 
+ /// Posts to the main thread that the guest of window `id` set a mode.
+ pub(crate) fn guest_mode_changed(id: u64) {
++    if given::on() {
++        return given::guest_mode_changed();
++    }
+     post_main(move |mtm| {
+         if sdl_windows() {
+             sdl::windows::guest_mode_changed(id);
+@@ -91,6 +97,9 @@ pub(crate) fn guest_mode_changed(id: u64) {
+ 
+ /// Posts a cursor refresh of window `id` to the main thread.
+ pub(crate) fn cursor_changed(id: u64) {
++    if given::on() {
++        return; // a given layer has no window of the library's (`given`)
++    }
+     post_main(move |mtm| {
+         if sdl_windows() {
+             sdl::windows::cursor_changed(id);
+@@ -104,6 +113,9 @@ pub(crate) fn cursor_changed(id: u64) {
+ /// of `mode`, where a drag gone past another window's image's edge ended
+ /// ([`crate::Window::pointer_dropped_from_beyond`]).
+ pub(crate) fn pointer_dropped(id: u64, at: (u16, u16), mode: (u16, u16)) {
++    if given::on() {
++        return; // a given layer has no window of the library's (`given`)
++    }
+     post_main(move |mtm| {
+         if sdl_windows() {
+             sdl::windows::pointer_dropped(id, at, mode);
+@@ -115,6 +127,9 @@ pub(crate) fn pointer_dropped(id: u64, at: (u16, u16), mode: (u16, u16)) {
+ 
+ /// Posts the close of window `id` to the main thread.
+ pub(crate) fn close(id: u64) {
++    if given::on() {
++        return; // a given layer has no window of the library's (`given`)
++    }
+     post_main(move |mtm| {
+         if sdl_windows() {
+             sdl::windows::close(id);
+@@ -124,6 +139,15 @@ pub(crate) fn close(id: u64) {
+     });
+ }
+ 
++/// The host's screens: CoreGraphics', or the given layer's alone.
++pub(crate) fn host_screens() -> Vec<crate::screens::HostScreen> {
++    if given::on() {
++        given::host_screens()
++    } else {
++        screens::host_screens()
++    }
++}
++
+ /// Now, on the monotonic clock the library's platform reads (`OsClock`).
+ pub(crate) fn now() -> MonoTime {
+     OsClock::new().now_mono()
+diff --git a/crates/reims-vgpu-window/src/native/macos/given.rs b/crates/reims-vgpu-window/src/native/macos/given.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1b94f70f46399d97a4bfe9941bcd2351418136a9
+--- /dev/null
++++ b/crates/reims-vgpu-window/src/native/macos/given.rs
+@@ -0,0 +1,126 @@
++// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
++//! A `CAMetalLayer` the host gives ([`set_metal_layer`]), as Android's host gives an
++//! `ANativeWindow`: the next display that opens a window draws into it, from its render thread
++//! alone, with no application, window or main run loop of the library's. The host shows the layer
++//! where it likes (in a window of its own, or another process's through a Core Animation context),
++//! and gives the window no input. The image is laid out in the layer's drawable size, a pixel a
++//! point, which is also the one screen the host has ([`host_screens`]).
++
++use std::ffi::c_void;
++use std::sync::{Arc, Weak};
++
++use objc2::rc::Retained;
++use objc2_quartz_core::CAMetalLayer;
++use reims_vgpu_vulkan::core::sync::Mutex;
++
++use super::render::{self, LayerRef};
++use crate::geometry::{self, Insets};
++use crate::handle::Window;
++use crate::screens::HostScreen;
++
++/// The refresh the given layer's one screen reports.
++const REFRESH_HZ: f64 = 60.0;
++
++struct Given {
++    /// The layer the host gave, which no display took yet.
++    layer: Option<LayerRef>,
++    /// Its drawable size when it was given.
++    pixels: Option<(u32, u32)>,
++    /// Whether the host gave one: every window of the process is then a given layer's.
++    on: bool,
++    /// The window drawing into it.
++    active: Weak<Window>,
++}
++
++static GIVEN: Mutex<Given> = Mutex::new(Given {
++    layer: None,
++    pixels: None,
++    on: false,
++    active: Weak::new(),
++});
++
++/// The host gives `layer`, a `CAMetalLayer`, for the window of the next display that opens one:
++/// the library retains it. Null gives none.
++///
++/// # Safety
++///
++/// `layer` is null or a live `CAMetalLayer`.
++pub unsafe fn set_metal_layer(layer: *mut c_void) {
++    // SAFETY: the caller's: null, or a live CAMetalLayer, retained here.
++    let layer: Option<Retained<CAMetalLayer>> =
++        unsafe { Retained::retain(layer.cast::<CAMetalLayer>()) };
++    if let Some(layer) = &layer {
++        render::configure_layer(layer);
++    }
++    let pixels = layer.as_ref().map(|layer| {
++        let size = layer.drawableSize();
++        (size.width as u32, size.height as u32)
++    });
++    let mut given = GIVEN.lock();
++    given.on |= layer.is_some();
++    given.pixels = pixels;
++    given.layer = layer.as_deref().map(LayerRef::new);
++}
++
++/// Whether the host gave a layer: the windows are its, and nothing goes to the main thread.
++pub fn on() -> bool {
++    GIVEN.lock().on
++}
++
++/// Lays `window`'s image out in the given layer's drawable for its guest's mode.
++fn lay_out(window: &Window, pixels: (u32, u32)) {
++    window.surface().set_layout(geometry::layout(
++        (f64::from(pixels.0), f64::from(pixels.1)),
++        1.0,
++        Insets::default(),
++        window.mode(),
++    ));
++}
++
++/// Starts `window`'s render thread over the given layer, which it takes; where none is left,
++/// says so and opens nothing.
++pub(crate) fn open(window: &Arc<Window>) {
++    let mut given = GIVEN.lock();
++    let (Some(layer), Some(pixels)) = (given.layer.take(), given.pixels) else {
++        crate::told::none(
++            "the host gave no CAMetalLayer for the display's window (rvg_macos_set_metal_layer), \
++             or another display's window took it",
++        );
++        return;
++    };
++    given.active = Arc::downgrade(window);
++    drop(given);
++    render::start(Arc::clone(window));
++    window.opening();
++    let surface = window.surface();
++    surface.set_layer(layer);
++    lay_out(window, pixels);
++    surface.set_visible(true);
++}
++
++/// The guest set a mode: the image is laid out again for it.
++pub(crate) fn guest_mode_changed() {
++    let (active, pixels) = {
++        let given = GIVEN.lock();
++        (given.active.upgrade(), given.pixels)
++    };
++    if let (Some(window), Some(pixels)) = (active, pixels) {
++        lay_out(&window, pixels);
++    }
++}
++
++/// The host's screens: the given layer's size, a pixel a point.
++pub(crate) fn host_screens() -> Vec<HostScreen> {
++    GIVEN
++        .lock()
++        .pixels
++        .map(|pixels| HostScreen {
++            id: 0,
++            pixels,
++            scale: 1.0,
++            refresh_hz: REFRESH_HZ,
++            rates_hz: vec![REFRESH_HZ],
++        })
++        .into_iter()
++        .collect()
++}
+diff --git a/crates/reims-vgpu-window/src/native/macos/render.rs b/crates/reims-vgpu-window/src/native/macos/render.rs
+index 35713fc8f829429380cabc67949f4b649b4da15b..13aef78602de6ea2b40a020ae604b93bb71a046b 100644
+--- a/crates/reims-vgpu-window/src/native/macos/render.rs
++++ b/crates/reims-vgpu-window/src/native/macos/render.rs
+@@ -362,7 +362,11 @@ fn run(window: &Window) {
+     // The swapchain and the surface go before the layer under them.
+     drop(presenting);
+     if let Some(layer) = layer {
+-        post_main(move |_| drop(layer));
++        if super::given::on() {
++            drop(layer); // no main run loop of the library's (`given`)
++        } else {
++            post_main(move |_| drop(layer));
++        }
+     }
+ }
+ 
+diff --git a/crates/reims-vgpu-window/src/told.rs b/crates/reims-vgpu-window/src/told.rs
+index 22c6b22ef6065cb06ad24eb69f7365c4dc3ca326..1526d0a33e0b135eff7f96d48d99e5ee1616fd71 100644
+--- a/crates/reims-vgpu-window/src/told.rs
++++ b/crates/reims-vgpu-window/src/told.rs
+@@ -90,8 +90,16 @@ pub(crate) fn not_opened(display: u64) {
+ 
+ /// No window opens, for `why`.
+ #[cfg_attr(
+-    not(any(target_os = "linux", target_os = "windows", target_os = "android")),
+-    expect(dead_code, reason = "only SDL's UI thread chooses a window system")
++    not(any(
++        target_os = "linux",
++        target_os = "windows",
++        target_os = "android",
++        target_os = "macos"
++    )),
++    expect(
++        dead_code,
++        reason = "only SDL's UI thread, Android's and a given layer open none"
++    )
+ )]
+ pub(crate) fn none(why: &str) {
+     NONE_TOLD.store(true, Ordering::Release);
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index eb88e4669adaa8061d285120223ca591ba1d81a1..d174d1dd9ef0e8daf17aba2617a09f0db242b235 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -2573,11 +2573,11 @@ pub(crate) struct DisplayHold {
+ #[derive(Default)]
+ struct DisplayHoldAnswers {
+     released: Vec<DrainAnswer>,
+-    #[cfg(target_os = "android")]
++    #[cfg(any(target_os = "android", target_os = "macos"))]
+     copied: Option<DrainAnswer>,
+ }
+ 
+-#[cfg(target_os = "android")]
++#[cfg(any(target_os = "android", target_os = "macos"))]
+ impl DisplayHold {
+     fn notify_copied(&self) {
+         let notice = self.answers.lock().copied.take();
+@@ -3128,7 +3128,7 @@ impl<P: Platform> DrawnPresents<P> {
+             return;
+         }
+         let finished = Box::new(move |_info: CompletedInfo| {
+-            #[cfg(target_os = "android")]
++            #[cfg(any(target_os = "android", target_os = "macos"))]
+             if _info.status
+                 == reims_vgpu_vulkan::core::platform::types::CommandBufferStatus::COMPLETED
+                 && let Some(source) = &hold
+@@ -5711,6 +5711,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                 {
+                     shown.hold.answers.lock().copied = Some(answer.android_copy_notice());
+                 }
++                // A host that gave its own layer (gpu-host's) waits for the same notice.
++                #[cfg(target_os = "macos")]
++                if reims_vgpu_window::metal_layer_given() {
++                    shown.hold.answers.lock().copied = Some(answer.android_copy_notice());
++                }
+                 let color = staging.lock().take();
+                 self.presents.present(
+                     display,
+diff --git a/crates/reims-vgpu/src/lib.rs b/crates/reims-vgpu/src/lib.rs
+index 9fc1a3b8bedf24fa160bb5e2281ddab3508d8488..561015aa4b1cb944ca25cdb3885d21934b47e5b6 100644
+--- a/crates/reims-vgpu/src/lib.rs
++++ b/crates/reims-vgpu/src/lib.rs
+@@ -60,6 +60,11 @@ pub use reims_vgpu_vulkan::RtPlatform;
+ pub type DefaultPlatform = RtPlatform;
+ #[cfg(target_os = "android")]
+ pub use reims_vgpu_window::replace_native_window as replace_android_native_window;
++/// On macOS, gives the library a `CAMetalLayer` of the host's, which the window of the next
++/// device made with one draws into (`reims-vgpu-window`'s `native/macos/given.rs`); the C API's
++/// `rvg_macos_set_metal_layer`.
++#[cfg(target_os = "macos")]
++pub use reims_vgpu_window::set_metal_layer as set_macos_metal_layer;
+ /// On Android, gives the library the host's `ANativeWindow`, which the window of the next
+ /// device made with one draws into (`reims-vgpu-window`'s `native/android.rs`); the C API's
+ /// `rvg_android_set_native_window`.

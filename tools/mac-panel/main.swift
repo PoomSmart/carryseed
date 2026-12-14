@@ -96,6 +96,84 @@ func inputRecord(_ magic: UInt32, _ a: UInt32, _ b: UInt32,
     return packet
 }
 
+// In the GPU mode gpu-host draws the screen into a Core Animation layer of its own; the window
+// shows that layer through a CALayerHost (QuartzCore's, by the context's ID), with no copy, while
+// it has the guest's picture ('IDLV' 1). Otherwise the panel link's image shows. The link is
+// gpu/host/display_out_mac.mm's: 16-byte packets of four little-endian words.
+private final class HostDisplay: @unchecked Sendable {
+    /// Called on the main thread: the context to show (0: none) and its size, and whether it is live.
+    var changed: ((UInt32, CGSize, Bool) -> Void)?
+    private let lock = NSLock()
+    private var fd: Int32 = -1
+    private var showing = false
+
+    func start() {
+        Thread.detachNewThread { [self] in
+            Thread.current.name = "mac-panel.host-display"
+            while true {
+                guard let path = HostDisplaySocket.shared.path, let socket = connectUnix(path) else {
+                    Thread.sleep(forTimeInterval: 0.5)
+                    continue
+                }
+                lock.lock()
+                fd = socket
+                let show = showing
+                lock.unlock()
+                send(socket, show)
+                var context: UInt32 = 0
+                var size = CGSize.zero
+                var words = [UInt32](repeating: 0, count: 4)
+                while read(socket, &words) {
+                    switch words[0] {
+                    case 0x49444358:  // 'IDCX'
+                        context = words[1]
+                        size = CGSize(width: Int(words[2]), height: Int(words[3]))
+                        post(context, size, false)
+                    case 0x49444c56:  // 'IDLV'
+                        post(context, size, words[1] != 0)
+                    default: break
+                    }
+                }
+                lock.lock()
+                fd = -1
+                lock.unlock()
+                close(socket)
+                post(0, .zero, false)
+            }
+        }
+    }
+
+    /// Whether the window is on screen: gpu-host draws only then.
+    func setShowing(_ value: Bool) {
+        lock.lock()
+        showing = value
+        let socket = fd
+        lock.unlock()
+        if socket >= 0 { send(socket, value) }
+    }
+
+    private func send(_ socket: Int32, _ value: Bool) {
+        var words: [UInt32] = [0x49445348, value ? 1 : 0, 0, 0]  // 'IDSH'
+        _ = words.withUnsafeMutableBytes { Darwin.send(socket, $0.baseAddress, $0.count, 0) }
+    }
+
+    private func read(_ socket: Int32, _ words: inout [UInt32]) -> Bool {
+        words.withUnsafeMutableBytes { buffer in
+            var got = 0
+            while got < buffer.count {
+                let n = recv(socket, buffer.baseAddress! + got, buffer.count - got, 0)
+                if n <= 0 { return false }
+                got += n
+            }
+            return true
+        }
+    }
+
+    private func post(_ context: UInt32, _ size: CGSize, _ live: Bool) {
+        DispatchQueue.main.async { self.changed?(context, size, live) }
+    }
+}
+
 private final class PanelLink {
     struct Snapshot {
         var session: UInt64?
@@ -1006,7 +1084,44 @@ private final class PanelView: NSView {
         let rect = panelSize == .zero ? bounds : AVMakeRect(aspectRatio: panelSize, insideRect: bounds)
         screenLayer.frame = rect
         screenLayer.cornerRadius = min(rect.width, rect.height) * 0.12
+        placeHostLayer()
         CATransaction.commit()
+    }
+
+    // gpu-host's layer (HostDisplay), over the panel's image while it has the guest's picture.
+    private var hostLayer: CALayer?
+    private var hostSize = CGSize.zero
+
+    func showHost(context: UInt32, size: CGSize, live: Bool) {
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if context == 0 {
+            hostLayer?.removeFromSuperlayer()
+            hostLayer = nil
+        } else {
+            if hostLayer == nil || (hostLayer?.value(forKey: "contextId") as? UInt32) != context,
+               let type = NSClassFromString("CALayerHost") as? CALayer.Type {
+                hostLayer?.removeFromSuperlayer()
+                let layer = type.init()
+                layer.setValue(context, forKey: "contextId")
+                layer.anchorPoint = .zero
+                screenLayer.addSublayer(layer)
+                hostLayer = layer
+            }
+            hostSize = size
+            hostLayer?.isHidden = !live
+            placeHostLayer()
+        }
+        CATransaction.commit()
+    }
+
+    private func placeHostLayer() {
+        guard let hostLayer, hostSize.width > 0, hostSize.height > 0 else { return }
+        // The remote layer is hostSize points (a pixel a point): scaled to the screen's rect.
+        let scale = screenLayer.bounds.width / hostSize.width
+        hostLayer.bounds = CGRect(origin: .zero, size: hostSize)
+        hostLayer.position = .zero
+        hostLayer.transform = CATransform3DMakeScale(scale, scale, 1)
     }
 
     func display(_ image: CGImage?) {
@@ -1970,6 +2085,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     private var showHUD = false
     private var pinchItem: NSMenuItem?
     private var settings: Settings?
+    private let hostDisplay = HostDisplay()
     private let keepConnected = ["CARRYSEED_KEEP_CONNECTED", "PIPSILL_KEEP_CONNECTED"]  // the latter: the name before 0.2
         .contains { ProcessInfo.processInfo.environment[$0] == "1" }
 
@@ -1977,6 +2093,10 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
         let panel = PanelLink()
         self.panel = panel
         view = PanelView(link: panel)
+        hostDisplay.changed = { [weak view] context, size, live in
+            view?.showHost(context: context, size: size, live: live)
+        }
+        hostDisplay.start()
         let initialSize = CGSize(width: 320, height: 320 * 2532.0 / 1170)
         window = PanelWindow(contentRect: CGRect(origin: .zero, size: initialSize),
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
@@ -2106,6 +2226,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
         }
         visible = value
         panel.setVisible(value && audio != nil && (!vm.enabled || vm.running))
+        hostDisplay.setShowing(value)
         present()
     }
 
