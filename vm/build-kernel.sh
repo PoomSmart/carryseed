@@ -35,7 +35,7 @@ scripts/kconfig/merge_config.sh -m .config /vm/kernel.config
 make olddefconfig
 while read -r option; do
     grep -Fxq "$option" .config || { echo "Missing kernel option $option" >&2; exit 1; }
-done < <(grep '^CONFIG_.*=y$' /vm/kernel.config; echo CONFIG_ARM64_VA_BITS=48; echo '# CONFIG_MODULES is not set')
+done < <(grep '^CONFIG_.*=y$' /vm/kernel.config; echo CONFIG_ARM64_VA_BITS=48; echo '# CONFIG_MODULES is not set'; echo '# CONFIG_STRICT_DEVMEM is not set')
 make -j"$(nproc)" Image
 cp --sparse=never arch/arm64/boot/Image /out/Image
 cp --sparse=never .config /out/kernel.config

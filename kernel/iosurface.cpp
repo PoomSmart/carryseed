@@ -188,7 +188,7 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
   }
   uint64_t addr = vm::allocate(len, vm::kHeapRangeLo);
   void* r = addr ? mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
-                        static_cast<off_t>(in_ram ? ram_at : 0))
+                        static_cast<off_t>(in_ram ? gpu::surface_ram_offset() + ram_at : 0))
                  : MAP_FAILED;
   if (!in_ram) close(fd);  // (the surface RAM's file is the process's, kept)
   if (r == MAP_FAILED) {
@@ -241,9 +241,18 @@ void drop_global(uint32_t id) {
   // Its memory back to the system, and zeros for the surface that takes the part next.
   int fd = -1;
   uint64_t ram_size = 0;
-  if (const uint64_t window = gpu::surface_window())
+  if (const uint64_t window = gpu::surface_window()) {
     memset(reinterpret_cast<void*>(window + ram_at), 0, ram_len);  // a huge page has no holes
-  else if (gpu::surface_ram(&fd, &ram_size))
+  } else if (const uint64_t phys = gpu::surface_ram_offset()) {
+    // /dev/mem's RAM has no holes either: zero it through a mapping of its own.
+    if (gpu::surface_ram(&fd, &ram_size)) {
+      void* at = mmap(nullptr, ram_len, PROT_READ | PROT_WRITE, MAP_SHARED, fd, static_cast<off_t>(phys + ram_at));
+      if (at != MAP_FAILED) {
+        memset(at, 0, ram_len);
+        munmap(at, ram_len);
+      }
+    }
+  } else if (gpu::surface_ram(&fd, &ram_size))
     fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
   shm::Hold h(g->lock);
   for (auto& s : g->s)

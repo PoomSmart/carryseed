@@ -220,6 +220,27 @@ int g_huge_fd = -1;
 // TCP: the surface RAM's huge page, and where this process has all of it (0: not yet).
 int g_surface_fd = -1;
 uint64_t g_surface_window = 0;
+// TCP: the pages' guest-physical addresses, and /dev/mem where this kernel lets ikernel map RAM
+// by its address. With it each process maps only the region's blocks the host granted it, and
+// each surface it uses, as over Unix; without it every process maps both pages whole.
+uint64_t g_region_phys = 0, g_surface_phys = 0;
+int g_mem_fd = -1;
+bool isolated() { return g_mem_fd >= 0; }
+
+// /dev/mem, if a page of the region maps through it (CONFIG_STRICT_DEVMEM off), else -1.
+int open_mem(uint64_t phys) {
+  const int fd = ::open("/dev/mem", O_RDWR | O_CLOEXEC);
+  if (fd < 0) return -1;
+  void* probe = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_SHARED, fd, static_cast<off_t>(phys));
+  if (probe == MAP_FAILED) {
+    ::close(fd);
+    return -1;
+  }
+  munmap(probe, 4096);
+  const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  ::close(fd);
+  return high;
+}
 
 bool resolve_tcp() {
   const size_t colon = g_host.rfind(':');
@@ -501,7 +522,7 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
     more.push_back(length);
     return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op);
   }
-  if (!tcp() && selector == kRgfxSelFree && in.size() == 1) {
+  if ((!tcp() || isolated()) && selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
     std::lock_guard<std::mutex> hold(g_lock);
     auto it = g_blocks.find(in[0]);
@@ -539,8 +560,8 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   std::lock_guard<std::mutex> hold(g_lock);
   if (generation != g_generation) return kIOReturnNotOpen;
   if (selector == kRgfxSelOpenContext) {
-    // A hugetlb page cannot be split into individual grants.
-    if (!g_window && tcp()) {
+    // A hugetlb page cannot be split into individual grants, but /dev/mem maps it by address.
+    if (!g_window && tcp() && !isolated()) {
       const auto size = gpulink::kRegionBytes;
       g_window = vm::allocate(size, vm::kAllocHint, size);
       if (g_window && mmap(reinterpret_cast<void*>(g_window), size, PROT_READ | PROT_WRITE,
@@ -559,11 +580,13 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
       out[4] = g_record.region_size;
     }
   }
-  if (!tcp() && rp.map_size != 0) {
+  if ((!tcp() || isolated()) && rp.map_size != 0) {
+    const int file = isolated() ? g_mem_fd : g_region_fd;
+    const uint64_t base = isolated() ? g_region_phys : 0;
     if (!g_window || rp.map_offset > g_record.region_size ||
         rp.map_size > g_record.region_size - rp.map_offset ||
         mmap(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, PROT_READ | PROT_WRITE,
-             MAP_SHARED | MAP_FIXED, g_region_fd, static_cast<off_t>(rp.map_offset)) == MAP_FAILED) {
+             MAP_SHARED | MAP_FIXED, file, static_cast<off_t>(base + rp.map_offset)) == MAP_FAILED) {
       logf("ikernel: no mapping of the GPU region's block at %#llx (%llu bytes, errno %d)",
            (unsigned long long)rp.map_offset, (unsigned long long)rp.map_size, errno);
       return kIOReturnNoMemory;
@@ -636,6 +659,13 @@ bool use_host(const char* socket_path) {
     g_present = false;
     logf("ikernel: --gpu %s: the host gave no device", socket_path);
     g_host.clear();
+  }
+  if (ok && tcp()) {
+    g_region_phys = rq.region_phys;
+    g_surface_phys = rq.surface_phys;
+    g_mem_fd = open_mem(g_region_phys);
+    logf("ikernel: GPU region %s", isolated() ? "granted block by block (/dev/mem)"
+                                               : "mapped whole in every process (no /dev/mem)");
   }
   if (ok) g_gone = shm::make<GonePorts>();
   return ok;
@@ -978,7 +1008,7 @@ bool surface_ram(int* fd, uint64_t* size) {
       int file = -1;
       if (tcp() && exchange(link, rq, nullptr, rp, bytes) && rp.result == 0 && g_surface_fd >= 0 &&
           rp.out[0] == gpulink::kRegionBytes) {
-        g_ram_fd = g_surface_fd;
+        g_ram_fd = isolated() ? g_mem_fd : g_surface_fd;
         g_ram_size = rp.out[0];
       } else if (!tcp() && exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 &&
                  rp.out[0] != 0) {
@@ -996,8 +1026,10 @@ bool surface_ram(int* fd, uint64_t* size) {
   return true;
 }
 
+uint64_t surface_ram_offset() { return isolated() ? g_surface_phys : 0; }
+
 uint64_t surface_window() {
-  if (!tcp() || g_surface_fd < 0) return 0;
+  if (!tcp() || g_surface_fd < 0 || isolated()) return 0;
   std::lock_guard<std::mutex> hold(g_ram_lock);
   if (!g_surface_window) {
     // A huge page is mapped whole, at an address of its alignment, once a process.

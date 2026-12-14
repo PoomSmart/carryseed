@@ -105,6 +105,9 @@ bool surface_ram(int* fd, uint64_t* size);
 // With a host over TCP: where this process has all of the surface RAM (a huge page, mapped
 // whole), surfaces lying at their offsets in it; 0 otherwise, surfaces mapped one by one.
 uint64_t surface_window();
+// Where the surface RAM begins in surface_ram()'s file: its guest-physical address where that
+// file is /dev/mem (each surface mapped on its own), else 0.
+uint64_t surface_ram_offset();
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);
