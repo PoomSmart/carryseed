@@ -119,15 +119,30 @@ private range (`fileport::kPrivate`): a low one is a guest's to take.
 - **Showing frames.** The panel reads the screen as today (about 60 fps, enough);
   `kPresent` to a Mac window (CAMetalLayer) does not exist yet.
 - Camera: a few compute kernels are still refused (`StyleEngine::Apply`, …), as on lavapipe.
-- A movie under `~/Desktop`, `~/Documents` or `~/Downloads` needs the app's folder permission
-  from macOS; a fresh, differently signed build has none and its preview stays black (the read
-  fails silently).
+- A movie under `~/Desktop`, `~/Documents` or `~/Downloads` needs the app's folder permission:
+  macOS asks once, and until it is answered the read waits and the preview stays black.
+- Videos record and save but do not play, as in the VZ mode (`KNOWN-ISSUES.md`: no hardware
+  video encoder). reims-vgpu's paravirtual VideoToolbox over the Mac's encoder would be the way.
 - One huge page for all clients: no per-process isolation of the region; the TCP port has no
   authentication (loopback only). Both are spike shortcuts.
 - The QEMU mode is 3 GiB more memory and ~100 MB more app (`Resources/gpu`); QEMU (GPL-2.0), Mesa (MIT) and their libraries' licenses are
   listed in the bundle's `LICENSES.txt`.
-- **The VMM.** QEMU is only the stand-in. For the product: evaluate libkrun (Apache-2.0,
-  Hypervisor.framework) for owning the guest's memory, else a small VMM of our own.
+- **The VMM.** QEMU is only the stand-in. What the product needs from one: guest RAM, or a
+  range of it, that another process (gpu-host) maps, at a guest-physical address the guest's
+  huge pages come from; virtio block (one read-only), network with port forwards, a console, and
+  a clean shutdown.
+  - **libkrun** (Apache-2.0, Hypervisor.framework; read 2026-12-14 at `main`, its 2.0 builder
+    API, not compatible with 1.x) has a custom kernel (`krun_payload_load_external`), read-only
+    disks (`krun_block_device_set_read_only`), vsock port forwards and consoles, but no way to give
+    or reach the guest's RAM (only `krun_vmm_builder_ram_mib`; it maps RAM itself in 2 MiB
+    blocks), no NUMA, and no huge pages on macOS. It would need a patch of ours: guest RAM, or a
+    second memory range, from a shared object whose descriptor goes to gpu-host.
+  - **Our own VMM** on Hypervisor.framework owns that by construction (`hv_vm_map` of shared
+    memory), at the cost of virtio block, net, console and vsock of our own.
+  - Either way the RAM should be anonymous shared memory (`shm_open`/a Mach memory entry), not a
+    file on APFS, which stalled the guest; with all of RAM shared the NUMA node is no longer
+    needed, only a known range for the huge pages.
+  Next step: patch libkrun for a shared RAM range and boot this rootfs with it.
 
 ## Sources
 
