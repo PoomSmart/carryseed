@@ -200,6 +200,9 @@ sockaddr_in g_tcp{};
 bool tcp() { return g_tcp.sin_family == AF_INET; }
 // All clients inherit this file, including across client close and guest exec.
 int g_huge_fd = -1;
+// TCP: the surface RAM's huge page, and where this process has all of it (0: not yet).
+int g_surface_fd = -1;
+uint64_t g_surface_window = 0;
 
 bool resolve_tcp() {
   const size_t colon = g_host.rfind(':');
@@ -215,6 +218,16 @@ bool resolve_tcp() {
   memcpy(&g_tcp, res->ai_addr, sizeof g_tcp);
   freeaddrinfo(res);
   return true;
+}
+
+// A 1 GiB hugetlb file of this VM's, in the private descriptor range (guest descriptors are
+// host descriptors), or -1.
+int huge_page(const char* name) {
+  const int fd = static_cast<int>(syscall(SYS_memfd_create, name, MFD_CLOEXEC | MFD_HUGETLB | MFD_HUGE_1GB));
+  if (fd < 0) return -1;
+  const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+  ::close(fd);
+  return high;
 }
 
 uint64_t region_phys(int fd) {
@@ -571,17 +584,17 @@ bool use_host(const char* socket_path) {
   rq.magic = gpulink::kMagic;
   rq.op = gpulink::kHello;
   if (tcp()) {
-    g_huge_fd = static_cast<int>(syscall(SYS_memfd_create, "idroid-gpu-region",
-                                         MFD_CLOEXEC | MFD_HUGETLB | MFD_HUGE_1GB));
-    if (g_huge_fd >= 0) {
-      // Guest descriptors are host descriptors: keep ours in the private range above them.
-      const int high = fcntl(g_huge_fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
-      ::close(g_huge_fd);
-      g_huge_fd = high;
-    }
+    g_huge_fd = huge_page("idroid-gpu-region");
     if (g_huge_fd >= 0) rq.region_phys = region_phys(g_huge_fd);
     if (!rq.region_phys)
       logf("ikernel: cannot obtain 1 GiB GPU huge page address (check hugetlb and pagemap access)");
+    // A second page for the surfaces, drawn in place there; without one they are copied.
+    g_surface_fd = huge_page("idroid-gpu-surfaces");
+    if (g_surface_fd >= 0) rq.surface_phys = region_phys(g_surface_fd);
+    if (!rq.surface_phys && g_surface_fd >= 0) {
+      ::close(g_surface_fd);
+      g_surface_fd = -1;
+    }
   }
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
@@ -592,6 +605,8 @@ bool use_host(const char* socket_path) {
   if (!ok) {
     if (g_huge_fd >= 0) ::close(g_huge_fd);
     g_huge_fd = -1;
+    if (g_surface_fd >= 0) ::close(g_surface_fd);
+    g_surface_fd = -1;
     g_present = false;
     logf("ikernel: --gpu %s: the host gave no device", socket_path);
     g_host.clear();
@@ -661,6 +676,7 @@ void reset() {
   std::lock_guard<std::mutex> hold(g_lock);
   g_opens = 0;
   g_window = 0;  // vm::reset dropped it
+  g_surface_window = 0;
   if (!g_host.empty()) {
     end_client();
     return;
@@ -934,7 +950,12 @@ bool surface_ram(int* fd, uint64_t* size) {
       gpulink::Reply rp{};
       std::vector<uint8_t> bytes;
       int file = -1;
-      if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
+      if (tcp() && exchange(link, rq, nullptr, rp, bytes) && rp.result == 0 && g_surface_fd >= 0 &&
+          rp.out[0] == gpulink::kRegionBytes) {
+        g_ram_fd = g_surface_fd;
+        g_ram_size = rp.out[0];
+      } else if (!tcp() && exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 &&
+                 rp.out[0] != 0) {
         g_ram_fd = file;
         g_ram_size = rp.out[0];
       } else if (file >= 0) {
@@ -947,6 +968,24 @@ bool surface_ram(int* fd, uint64_t* size) {
   *fd = g_ram_fd;
   *size = g_ram_size;
   return true;
+}
+
+uint64_t surface_window() {
+  if (!tcp() || g_surface_fd < 0) return 0;
+  std::lock_guard<std::mutex> hold(g_ram_lock);
+  if (!g_surface_window) {
+    // A huge page is mapped whole, at an address of its alignment, once a process.
+    const auto size = gpulink::kRegionBytes;
+    const uint64_t at = vm::allocate(size, vm::kAllocHint, size);
+    if (at && mmap(reinterpret_cast<void*>(at), size, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED,
+                   g_surface_fd, 0) != MAP_FAILED) {
+      g_surface_window = at;
+    } else {
+      logf("ikernel: no mapping of the GPU surface RAM (errno %d)", errno);
+      if (at) vm::release(at, size);
+    }
+  }
+  return g_surface_window;
 }
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }

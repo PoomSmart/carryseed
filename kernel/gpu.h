@@ -102,6 +102,9 @@ bool present_surface(uint32_t surface, bool* copied = nullptr, uint64_t since_ns
 //
 // The surface RAM's file, open in this process, and its size: false where the host has none.
 bool surface_ram(int* fd, uint64_t* size);
+// With a host over TCP: where this process has all of the surface RAM (a huge page, mapped
+// whole), surfaces lying at their offsets in it; 0 otherwise, surfaces mapped one by one.
+uint64_t surface_window();
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);

@@ -180,6 +180,12 @@ bool attach(uint32_t id, uint64_t alloc_size, bool create, Local* out, bool in_r
       return false;
     }
   }
+  // Over TCP the surface RAM is one huge page, mapped whole: the surface lies at its offset.
+  if (const uint64_t window = in_ram ? gpu::surface_window() : 0) {
+    g_local.push_back({id, window + ram_at, len, 1, in_ram, ram_at});
+    *out = g_local.back();
+    return true;
+  }
   uint64_t addr = vm::allocate(len, vm::kHeapRangeLo);
   void* r = addr ? mmap(reinterpret_cast<void*>(addr), len, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, fd,
                         static_cast<off_t>(in_ram ? ram_at : 0))
@@ -199,7 +205,7 @@ void detach(uint32_t id) {
   for (size_t i = 0; i < g_local.size(); ++i) {
     if (g_local[i].id != id) continue;
     if (--g_local[i].refs > 0) return;
-    vm::release(g_local[i].addr, g_local[i].len);
+    if (!(g_local[i].in_ram && gpu::surface_window())) vm::release(g_local[i].addr, g_local[i].len);
     g_local.erase(g_local.begin() + static_cast<long>(i));
     return;
   }
@@ -235,7 +241,9 @@ void drop_global(uint32_t id) {
   // Its memory back to the system, and zeros for the surface that takes the part next.
   int fd = -1;
   uint64_t ram_size = 0;
-  if (gpu::surface_ram(&fd, &ram_size))
+  if (const uint64_t window = gpu::surface_window())
+    memset(reinterpret_cast<void*>(window + ram_at), 0, ram_len);  // a huge page has no holes
+  else if (gpu::surface_ram(&fd, &ram_size))
     fallocate(fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, static_cast<off_t>(ram_at), static_cast<off_t>(ram_len));
   shm::Hold h(g->lock);
   for (auto& s : g->s)

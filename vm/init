@@ -21,7 +21,17 @@ shutdown() {
     kill -KILL -1
     wait
     sync
-    if mountpoint -q /data; then umount /data; fi
+    # Killed processes can still hold /data for a moment while they exit; retry before giving up
+    # to a read-only remount, so the filesystem is clean when power goes.
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        mountpoint -q /data || break
+        umount /data 2>/dev/null && break
+        sleep 0.5
+    done
+    if mountpoint -q /data; then
+        log "/data still busy; remounting read-only"
+        mount -o remount,ro /data
+    fi
     log "Powering off"
     busybox poweroff -f
     while :; do sleep 60; done
@@ -31,7 +41,10 @@ trap shutdown EXIT TERM INT "$power_signal"
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
-exec >/dev/hvc0 2>&1
+# Under Virtualization.framework the console is virtio's hvc0. Under QEMU (the app's Mac GPU
+# mode) it is the PL011 UART, and carryseed.gpu=tcp:HOST:PORT names the Mac's GPU host.
+gpu_host=$(sed -n 's/.*carryseed\.gpu=\([^ ]*\).*/\1/p' /proc/cmdline)
+if [ -c /dev/hvc0 ]; then exec >/dev/hvc0 2>&1; else exec >/dev/ttyAMA0 2>&1; fi
 log "Mounting writable directories"
 for dir in /run /tmp /var/tmp /var/log /root; do
     mount -t tmpfs tmpfs "$dir"
@@ -42,8 +55,13 @@ mkdir -p /dev/shm /dev/pts
 mount -t tmpfs tmpfs /dev/shm
 mount -t devpts devpts /dev/pts
 busybox hostname carryseed
-# A direct host shutdown signal also works without an ACPI event daemon.
-socat VSOCK-LISTEN:27044,reuseaddr EXEC:'/bin/kill -TERM 1' &
+# A direct host shutdown signal also works without an ACPI event daemon. QEMU has no vsock on
+# macOS: there the app reaches the guest's ports by TCP forwards instead.
+if [ -n "$gpu_host" ]; then
+    socat TCP-LISTEN:27044,reuseaddr EXEC:'/bin/kill -TERM 1' &
+else
+    socat VSOCK-LISTEN:27044,reuseaddr EXEC:'/bin/kill -TERM 1' &
+fi
 log "Configuring networking"
 ip link set lo up
 ip link set eth0 up
@@ -57,8 +75,13 @@ if ! dumpe2fs -h /dev/vdb >/dev/null 2>&1; then
     mkfs.ext4 -F -L carryseed-data /dev/vdb
 fi
 mount -t ext4 /dev/vdb /data
-log "Starting vsock relay"
-/usr/bin/python3 -I /sbin/carryseed-vsock-relay 27042 27043 8080 27045 27046 &
+if [ -n "$gpu_host" ]; then
+    # QEMU's forwards arrive from its user network, not from 127.0.0.1.
+    export IDROID_CAMERA_BIND=0.0.0.0 IDROID_GPU_HOST="$gpu_host"
+else
+    log "Starting vsock relay"
+    /usr/bin/python3 -I /sbin/carryseed-vsock-relay 27042 27043 8080 27045 27046 &
+fi
 log "Starting Carryseed"
 /usr/bin/tini -s -g -- /opt/idroid/docker/entrypoint.sh &
 service=$!

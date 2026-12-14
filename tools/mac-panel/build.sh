@@ -52,4 +52,5 @@ SOURCES
 else
     echo "Missing build/vm/Image or rootfs.img. Building for external service only." >&2
 fi
+"$source_dir/bundle-gpu.sh"
 codesign -f -s - --entitlements "$source_dir/Carryseed.entitlements" "$output_dir/Carryseed.app"

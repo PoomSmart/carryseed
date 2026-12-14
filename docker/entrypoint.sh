@@ -112,7 +112,17 @@ GPU_DIR=/opt/idroid/guest/gpu
 GPU_SOCKET=/run/idroid-gpu.sock
 GPU_ARGS=()
 BUNDLE="$ROOT_DIR/System/Library/Extensions/reims-graphics.bundle"
-if [ -x "$GPU_DIR/bin/gpu-host" ] && [ "${IDROID_GPU:-1}" != 0 ]; then
+if [ -n "${IDROID_GPU_HOST:-}" ] && [ -d "$GPU_DIR/reims-graphics.bundle" ]; then
+  # The Mac's GPU (the app's QEMU mode, vm/init): gpu-host runs on the Mac and the region lives
+  # in this VM's RAM (docs/mac-gpu.md). A real GPU draws fast enough for every program, so all
+  # get the device, with Core Animation's options as on Android (app/.../Gpu.java).
+  rm -rf "$BUNDLE"
+  cp -R "$GPU_DIR/reims-graphics.bundle" "$BUNDLE"
+  GPU_ARGS=(--gpu "$IDROID_GPU_HOST"
+            --guest-env CA_DISABLE_PRECOMPILED_PIPELINES=1 --guest-env CA_DISABLE_COMPRESSED_CG_IMAGES=1
+            --guest-env RB_DISABLE_GPU=1 --guest-env CA_DISABLE_COMPUTE_BLUR=1
+            --guest-env CA_DISABLE_BACKDROP_COMPUTE=1)
+elif [ -x "$GPU_DIR/bin/gpu-host" ] && [ "${IDROID_GPU:-1}" != 0 ]; then
   rm -rf "$BUNDLE"
   cp -R "$GPU_DIR/reims-graphics.bundle" "$BUNDLE"
   mkdir -p "$DATA/gpu/tmp"

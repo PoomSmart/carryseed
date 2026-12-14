@@ -70,18 +70,23 @@ B's blocker is shared memory, and a VMM of our own removes it: the guest's RAM i
 VMM maps, so the Mac can map it too. The spike checks that end to end with QEMU+HVF standing in
 for that VMM (`spikes/mac-gpu/`), before writing one.
 
-**How.** `qemu.sh` backs all guest RAM with a file (`memory-backend-file,share=on`; Homebrew's
-QEMU has no ivshmem on macOS) and reserves one 1 GiB huge page (`hugepagesz=1G hugepages=1`).
-With `--gpu tcp:HOST:PORT`, ikernel makes the GPU region itself out of that page
-(`memfd_create(MFD_HUGETLB | MFD_HUGE_1GB)`), reads its physical address from
-`/proc/self/pagemap` and sends it in `kHello`; every client maps the whole page at its window
-(a huge page cannot be split into grants). `gpu-host --tcp PORT --guest-ram FILE
---guest-ram-base 0x40000000` maps the file at that address and creates the device over it
-(reims-vgpu's new `region_base`/`region_length`), so nothing crosses as a descriptor. Calls go
-as before, framed over TCP. Surface RAM is off (`kSurfaceRam` unsupported: surfaces are copied).
-The host is native: reims-vgpu built by its own `cargo xtask dist`, Vulkan on Mesa 26.3
-**KosmicKrisp** (Homebrew `mesa`, `vulkan-loader`), on the Apple GPU. MoltenVK misses
-metal2vulkan's floor.
+**How.** The guest has two NUMA nodes: node 0 is plain RAM, node 1 a small file the Mac maps
+too (`memory-backend-file,share=on`; Homebrew's QEMU has no ivshmem on macOS), 3 GiB holding two
+1 GiB huge pages (`hugepagesz=1G hugepages=0:0,1:2`). Backing *all* guest RAM with a file on APFS
+stalled the UI for seconds (`kernel lock … held > 5 s` in kevent); with only the GPU node a file,
+the stalls are gone. With `--gpu tcp:HOST:PORT`, ikernel makes the GPU region out of one huge
+page (`memfd_create(MFD_HUGETLB | MFD_HUGE_1GB)`), reads its physical address from
+`/proc/self/pagemap` and sends it in `kHello` (`region_phys`); every client maps the whole page at
+its window (a huge page cannot be split into grants). The second page is the surface RAM
+(`surface_phys`): each process maps it whole once (`gpu::surface_window`) and every IOSurface lies
+at its offset there, so surfaces are drawn in place as on Android; a dropped surface is zeroed
+instead of punched out. `gpu-host --tcp PORT --guest-ram FILE --guest-ram-base ADDR` (node 1's
+guest-physical base) maps both pages from the file, creates the device over the first
+(reims-vgpu's `region_base`/`region_length`) and gives it the second as its memory map; on the
+Mac's 16 KiB pages it takes `PAGES_16K`, which the surfaces' pages need. Nothing crosses as a
+descriptor; calls go as before, framed over TCP (gpu-host listens on loopback only). The host is
+native: reims-vgpu built by its own `cargo xtask dist`, Vulkan on Mesa 26.3 **KosmicKrisp**
+(Homebrew `mesa`, `vulkan-loader`), on the Apple GPU. MoltenVK misses metal2vulkan's floor.
 
 **Measured (Apple M6):**
 
@@ -90,8 +95,17 @@ metal2vulkan's floor.
 | Shared RAM, both ways (`/dev/mem` window; 100 000 handshakes; 4 MiB checksum) | coherent |
 | Atomics: 5 M `fetch_add` from each side on one word of the huge page | 10 000 000, exact |
 | `metaltri` over the link | `RgfxMetalDevice "Apple M6"`, 0 wrong pixels, compute right |
-| Camera, `--gpu-only cameracaptured`, frames from a movie (`camsrc.py`) | live preview; ~300 command buffers/s, the host near 0% CPU |
-| Every process on the GPU (Android's `--guest-env` set: `CA_DISABLE_PRECOMPILED_PIPELINES=1`, …) | Lock Screen, Home Screen, widgets and wallpaper drawn on the Mac's GPU; paging works |
+| Every process on the GPU (Android's `--guest-env` set: `CA_DISABLE_PRECOMPILED_PIPELINES=1`, …) | Lock Screen, Home Screen, widgets, wallpaper, apps drawn on the Mac's GPU |
+| 2 s drags on the Home Screen | 165–190 frames each, no `held > 5 s` |
+| Camera, frames from a movie (`camsrc.py` or the app's movie source) | live preview ~34 fps, the host near 0% CPU |
+| Taking a photo | saved to DCIM and shown in Photos (needs the surface RAM: without it `IOSurface` textures in place are refused and the capture never completes) |
+
+**In the app.** Settings → General → "Use the Mac's GPU (QEMU, experimental)" (`vmGPU`) boots
+the same layout from the app bundle (`GuestVM.swift`'s `GPUBoot`): gpu-host and QEMU with their
+Homebrew libraries copied in by `tools/mac-panel/bundle-gpu.sh` (QEMU signed with
+`qemu.entitlements` for the hypervisor), the service's ports as QEMU host forwards behind the
+same loopback bridges, shutdown through port 27044 then QMP. `vm/init` reads `carryseed.gpu=`
+from the kernel command line and the entrypoint gives every process the device.
 
 **What it took beyond the link.** KosmicKrisp has no fragment shader interlock and no
 `VK_EXT_rasterization_order_attachment_access`, so the device now answers raster order groups
@@ -102,16 +116,16 @@ private range (`fileport::kPrivate`): a low one is a guest's to take.
 
 **Open:**
 
-- **Stalls.** The UI answers in bursts (one 2 s drag drew 46 frames, others none for seconds),
-  with `kernel lock … held > 5 s` in kevent. The same messages come in a boot without `--gpu` in
-  this QEMU setup, so it is the VM configuration, not the link; the Mac's GPU is nearly idle
-  (~65 ms of GPU time a second). Compare with the built-in VM before blaming either.
-- **Showing frames.** The panel reads the screen as today; `kPresent` to a Mac window
-  (CAMetalLayer) does not exist yet.
-- Camera: the first launch can outlast the launch watchdog while `cameracaptured` builds its
-  pipelines; a few of its compute kernels are still refused (`StyleEngine::Apply`, …).
+- **Showing frames.** The panel reads the screen as today (about 60 fps, enough);
+  `kPresent` to a Mac window (CAMetalLayer) does not exist yet.
+- Camera: a few compute kernels are still refused (`StyleEngine::Apply`, …), as on lavapipe.
+- A movie under `~/Desktop`, `~/Documents` or `~/Downloads` needs the app's folder permission
+  from macOS; a fresh, differently signed build has none and its preview stays black (the read
+  fails silently).
 - One huge page for all clients: no per-process isolation of the region; the TCP port has no
-  authentication. Both are spike shortcuts.
+  authentication (loopback only). Both are spike shortcuts.
+- The QEMU mode is 3 GiB more memory and ~100 MB more app (`Resources/gpu`); QEMU (GPL-2.0), Mesa (MIT) and their libraries' licenses are
+  listed in the bundle's `LICENSES.txt`.
 - **The VMM.** QEMU is only the stand-in. For the product: evaluate libkrun (Apache-2.0,
   Hypervisor.framework) for owning the guest's memory, else a small VMM of our own.
 

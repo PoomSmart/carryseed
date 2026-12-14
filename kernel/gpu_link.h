@@ -125,7 +125,8 @@ struct Request {
   uint32_t struct_in_size;  // the bytes after this
   uint64_t struct_out_max;
   uint64_t in[kScalars];
-  uint64_t region_phys;  // TCP kHello only, omitted on Unix
+  uint64_t region_phys;   // TCP kHello only, omitted on Unix: the region's huge page
+  uint64_t surface_phys;  // TCP kHello only: the surface RAM's huge page, 0 for none
 };
 
 inline constexpr size_t kUnixHeader = offsetof(Request, region_phys);

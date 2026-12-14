@@ -1307,13 +1307,22 @@ private final class Settings: NSObject {
                 [NSTextField(labelWithString: "Linux:"), vmStatus],
                 [NSTextField(labelWithString: "CPUs:"), resource("vmCPU", GuestVM.defaultCPU, GuestVM.cpuRange)],
                 [NSTextField(labelWithString: "Memory (MiB):"), resource("vmMemory", GuestVM.defaultMemory, GuestVM.memoryRange)],
+            ]
+            if vm.gpuAvailable {
+                let gpu = NSButton(checkboxWithTitle: "Use the Mac's GPU (QEMU, experimental)",
+                                   target: self, action: #selector(changeGPU))
+                gpu.state = UserDefaults.standard.bool(forKey: "vmGPU") ? .on : .off
+                gpu.toolTip = "Runs Linux under QEMU so iOS draws with this Mac's GPU. Uses 3 GiB more memory."
+                rows.append([NSGridCell.emptyContentView, gpu])
+            }
+            rows += [
                 [NSGridCell.emptyContentView, NSTextField(labelWithString: "Changes apply on the next start.")],
                 [NSTextField(labelWithString: "Data disk:"), path],
                 [NSGridCell.emptyContentView, diskSize],
                 [NSGridCell.emptyContentView, NSStackView(views: [reveal, reset])],
             ]
         }
-        addTab("General", symbol: "gearshape", content: grid(rows), height: vm.bundled ? 430 : 160)
+        addTab("General", symbol: "gearshape", content: grid(rows), height: vm.bundled ? (vm.gpuAvailable ? 465 : 430) : 160)
 
         slider.isContinuous = false
         slider.target = self
@@ -1458,6 +1467,10 @@ private final class Settings: NSObject {
         let value = GuestVM.setting(key, cpu ? GuestVM.defaultCPU : GuestVM.defaultMemory,
                                     cpu ? GuestVM.cpuRange : GuestVM.memoryRange)
         sender.integerValue = value
+    }
+
+    @objc private func changeGPU(_ sender: NSButton) {
+        UserDefaults.standard.set(sender.state == .on, forKey: "vmGPU")
     }
 
     @objc private func changeMode(_ sender: NSButton) {

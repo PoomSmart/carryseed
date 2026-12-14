@@ -21,7 +21,7 @@ if [ "$identity" = "Developer ID Application" ]; then
     [ -n "$identity" ] || { echo "no Developer ID Application identity for $APPLE_TEAM_ID" >&2; exit 1; }
 fi
 
-"$source_dir/build.sh"
+GPU_SIGN_IDENTITY="$identity" "$source_dir/build.sh"
 version=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")
 zip="$output_dir/Carryseed-$version-macos.zip"
 

@@ -509,29 +509,39 @@ bool tcp() { return guest_ram >= 0; }
 class Host {
  public:
   // Publish only a fully initialized device. Other connections can arrive before Hello.
-  bool hello(uint64_t phys) {
+  bool hello(uint64_t phys, uint64_t surface_phys) {
     std::lock_guard<std::mutex> hold(start_lock_);
-    constexpr uint64_t size = gpulink::kRegionBytes;
     if (region_phys_) return phys == region_phys_ && started.load();
-    if (!phys || phys < guest_base || phys % size) return false;
-    uint64_t offset = phys - guest_base;
-    struct stat st{};
-    if (fstat(guest_ram, &st) || st.st_size < static_cast<off_t>(size) ||
-        offset > static_cast<uint64_t>(st.st_size) - size)
-      return false;
-    void* at = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, guest_ram, static_cast<off_t>(offset));
-    if (at == MAP_FAILED) {
-      say("guest RAM mmap: %s", strerror(errno));
-      return false;
-    }
-    // The library may retain the mapping until exit, even after a failed start.
+    void* at = guest_page(phys);
+    if (!at) return false;
+    // The surfaces' memory, a second huge page of the guest's, where ikernel has one: surfaces
+    // are drawn in place there. Without it they are copied.
+    void* surfaces = surface_phys ? guest_page(surface_phys) : nullptr;
+    // The library may retain the mappings until exit, even after a failed start.
     region_phys_ = phys;
-    if (!start(nullptr, 0, at)) return false;
+    if (!start(nullptr, 0, at, surfaces)) return false;
     started.store(true);
     return true;
   }
 
-  bool start(DisplayOut* display, uint64_t surface_ram_bytes, void* region = nullptr) {
+  // One 1 GiB huge page of the guest's RAM, at guest-physical `phys`, mapped here.
+  void* guest_page(uint64_t phys) {
+    constexpr uint64_t size = gpulink::kRegionBytes;
+    if (!phys || phys < guest_base || phys % size) return nullptr;
+    uint64_t offset = phys - guest_base;
+    struct stat st{};
+    if (fstat(guest_ram, &st) || st.st_size < static_cast<off_t>(size) ||
+        offset > static_cast<uint64_t>(st.st_size) - size)
+      return nullptr;
+    void* at = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, guest_ram, static_cast<off_t>(offset));
+    if (at == MAP_FAILED) {
+      say("guest RAM mmap: %s", strerror(errno));
+      return nullptr;
+    }
+    return at;
+  }
+
+  bool start(DisplayOut* display, uint64_t surface_ram_bytes, void* region = nullptr, void* surfaces = nullptr) {
     display_out_ = display;
     RvgMemoryRange ram_range = {};
     RvgMemoryMap ram_map = {&ram_range, 1};
@@ -556,6 +566,12 @@ class Host {
       }
     }
 #endif
+    if (surfaces) {
+      ram_size_ = gpulink::kRegionBytes;
+      ram_range.physical_address = kSurfaceRamBase;
+      ram_range.physical_length = ram_size_;
+      ram_range.host_address = surfaces;
+    }
     RvgGraphicsCallbacks cb = {};
     cb.struct_size = sizeof cb;
     cb.ctx = this;
@@ -602,10 +618,19 @@ class Host {
                 read_reg(RGFX_REG_FEATURES_LO);
     features_ext_ = read_reg(RGFX_REG_FEATURES_EXT);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_RESET);
+    // A host of 16 KiB pages (macOS) offers the surfaces' pages only to a driver that takes
+    // PAGES_16K, whose runs are whole 16 KiB pages, as ikernel's surface RAM's are: taking it
+    // (in _HI first) widens the offer, read again.
+    uint32_t high = 0;
+    if (ram_size_ && (features_ & RGFX_FEATURE_PAGES_16K)) {
+      high = static_cast<uint32_t>(RGFX_FEATURE_PAGES_16K >> 32);
+      write_reg(RGFX_REG_DRIVER_FEATURES_HI, high);
+      features_ = (static_cast<uint64_t>(read_reg(RGFX_REG_FEATURES_HI)) << 32) | read_reg(RGFX_REG_FEATURES_LO);
+    }
     // The one feature from bit 3 this driver carries out (RgfxFeatures.hpp).
     write_reg(RGFX_REG_DRIVER_FEATURES_LO,
               static_cast<uint32_t>(features_ & RGFX_FEATURE_SHARED_EVENT_NAMES));
-    write_reg(RGFX_REG_DRIVER_FEATURES_HI, 0);
+    write_reg(RGFX_REG_DRIVER_FEATURES_HI, high);
     produced_ = load64(ring0_submit() + kProducer);
     consumed_ = load64(ring0_complete() + kConsumer);
     write_reg(RGFX_REG_STATUS, RGFX_STATUS_DRIVER_READY);
@@ -674,7 +699,7 @@ class Host {
       int pass_fd = -1;
       switch (rq.op) {
         case gpulink::kHello: {
-          if (tcp() && !hello(rq.region_phys)) {
+          if (tcp() && !hello(rq.region_phys, rq.surface_phys)) {
             rp.result = kIOReturnBadArgument;
             break;
           }
@@ -3580,7 +3605,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     inet.sin_family = AF_INET;
-    inet.sin_addr.s_addr = htonl(INADDR_ANY);
+    inet.sin_addr.s_addr = htonl(INADDR_LOOPBACK);  // QEMU's user network arrives on loopback
     inet.sin_port = htons(static_cast<uint16_t>(number));
     address = reinterpret_cast<sockaddr*>(&inet);
     addr_len = sizeof inet;
