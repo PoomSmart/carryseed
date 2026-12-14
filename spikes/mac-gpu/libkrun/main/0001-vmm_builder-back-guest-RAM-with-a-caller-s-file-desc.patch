@@ -1,0 +1,577 @@
+From 3148db712363abcda9c4c5602076223e83bc86dd Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Mon, 14 Dec 2026 12:05:27 -0800
+Subject: [PATCH] vmm_builder: back guest RAM with a caller's file descriptor
+
+Add VmmBuilder::guest_ram_fd (krun_vmm_builder_guest_ram_fd): the VMM maps
+guest RAM MAP_SHARED from a file the caller gives (a POSIX shared memory
+object or a memfd, sized to at least the RAM), each RAM region at the next
+offset, so another host process can map the same pages. One use is a GPU
+server on macOS reading and writing guest buffers in place.
+
+The descriptor is duplicated with close-on-exec. The kernel is copied into
+RAM rather than mapped, the file is checked to be large enough, and the
+option is refused with vhost-user (which brings its own memfds), with TEE
+and Nitro guests, and with the macOS balloon, which remaps RAM in blocks.
+
+Signed-off-by: Everett <everettjf@live.com>
+---
+ bindings/libkrun-via-libc/ffier-krun.json |  37 ++++
+ include/libkrun.h                         |  15 ++
+ src/libkrun/src/api/vmm_builder.rs        |  52 ++++++
+ src/libkrun/src/vmm/builder.rs            | 206 +++++++++++++++++++---
+ src/libkrun/src/vmm/linux/vstate.rs       |   1 +
+ src/libkrun/src/vmm/resources.rs          |   9 +-
+ 6 files changed, 298 insertions(+), 22 deletions(-)
+
+diff --git a/bindings/libkrun-via-libc/ffier-krun.json b/bindings/libkrun-via-libc/ffier-krun.json
+index f5b0dbf6..b81ff83d 100644
+--- a/bindings/libkrun-via-libc/ffier-krun.json
++++ b/bindings/libkrun-via-libc/ffier-krun.json
+@@ -2020,6 +2020,43 @@
+           },
+           "ffi_name": "krun_vmm_builder_split_irqchip"
+         },
++        {
++          "name": "guest_ram_fd",
++          "doc": [
++            " Back guest RAM with a shared mapping of a read-write file descriptor.",
++            "",
++            " The builder duplicates `fd` with close-on-exec, so the caller may close",
++            " it after this call. Size the file (e.g. a POSIX shared memory object",
++            " or memfd) to at least the guest RAM size before building the VM and",
++            " do not shrink it while the VM runs. RAM regions occupy consecutive",
++            " file offsets starting at zero, excluding firmware and address gaps.",
++            "",
++            " Incompatible with vhost-user, confidential guests and the macOS balloon."
++          ],
++          "receiver": "value",
++          "params": [
++            {
++              "name": "fd",
++              "param_kind": "regular",
++              "type": "BorrowedFd",
++              "type_args": [
++                "_"
++              ]
++            }
++          ],
++          "ret": {
++            "return_kind": "result",
++            "ok": {
++              "type": "Self"
++            },
++            "err_type": "VmmError",
++            "c_convention": "out_param"
++          },
++          "ffi_name": "krun_vmm_builder_guest_ram_fd",
++          "cfg": {
++            "kind": "unix"
++          }
++        },
+         {
+           "name": "transparent_huge_pages",
+           "doc": [
+diff --git a/include/libkrun.h b/include/libkrun.h
+index 3f8f0c83..4e025027 100644
+--- a/include/libkrun.h
++++ b/include/libkrun.h
+@@ -616,6 +616,21 @@ KrunResult krun_vmm_builder_invariant_tsc(KrunVmmBuilder* handle, bool enabled,
+ typedef KrunResult (*krun_vmm_builder_invariant_tsc_fn)(KrunVmmBuilder* handle, bool enabled, KrunError* err_out);
+ KrunResult krun_vmm_builder_split_irqchip(KrunVmmBuilder* handle, bool enabled, KrunError* err_out);
+ typedef KrunResult (*krun_vmm_builder_split_irqchip_fn)(KrunVmmBuilder* handle, bool enabled, KrunError* err_out);
++#if (defined(__unix__) || defined(__APPLE__))
++/**
++ * Back guest RAM with a shared mapping of a read-write file descriptor.
++ *
++ * The builder duplicates `fd` with close-on-exec, so the caller may close
++ * it after this call. Size the file (e.g. a POSIX shared memory object
++ * or memfd) to at least the guest RAM size before building the VM and
++ * do not shrink it while the VM runs. RAM regions occupy consecutive
++ * file offsets starting at zero, excluding firmware and address gaps.
++ *
++ * Incompatible with vhost-user, confidential guests and the macOS balloon.
++ */
++KrunResult krun_vmm_builder_guest_ram_fd(KrunVmmBuilder* handle, int fd, KrunError* err_out);
++typedef KrunResult (*krun_vmm_builder_guest_ram_fd_fn)(KrunVmmBuilder* handle, int fd, KrunError* err_out);
++#endif
+ /**
+  * Ask for transparent huge pages for guest memory.
+  *
+diff --git a/src/libkrun/src/api/vmm_builder.rs b/src/libkrun/src/api/vmm_builder.rs
+index 716aa2e4..aeb39cd8 100644
+--- a/src/libkrun/src/api/vmm_builder.rs
++++ b/src/libkrun/src/api/vmm_builder.rs
+@@ -1,3 +1,5 @@
++#[cfg(unix)]
++use std::fs::File;
+ use std::marker::PhantomData;
+ #[cfg(not(target_os = "windows"))]
+ use std::os::fd::{AsRawFd, BorrowedFd};
+@@ -36,6 +38,8 @@ pub struct VmmBuilder<'a> {
+     reset_exit_code: Option<u8>,
+     invariant_tsc: bool,
+     split_irqchip: bool,
++    #[cfg(unix)]
++    guest_ram_file: Option<Arc<File>>,
+     transparent_huge_pages: bool,
+     acpi: bool,
+     smbios_oem_strings: Vec<String>,
+@@ -163,6 +167,25 @@ impl<'a> VmmBuilder<'a> {
+         Ok(self)
+     }
+ 
++    /// Back guest RAM with a shared mapping of a read-write file descriptor.
++    ///
++    /// The builder duplicates `fd` with close-on-exec, so the caller may close
++    /// it after this call. Size the file (e.g. a POSIX shared memory object
++    /// or memfd) to at least the guest RAM size before building the VM and
++    /// do not shrink it while the VM runs. RAM regions occupy consecutive
++    /// file offsets starting at zero, excluding firmware and address gaps.
++    ///
++    /// Incompatible with vhost-user, confidential guests and the macOS balloon.
++    #[cfg(unix)]
++    pub fn guest_ram_fd(mut self, fd: BorrowedFd<'_>) -> Result<Self, VmmError> {
++        if cfg!(feature = "tee") {
++            return Err(VmmError::InvalidParam());
++        }
++        let fd = fd.try_clone_to_owned().map_err(|_| VmmError::BadFd())?;
++        self.guest_ram_file = Some(Arc::new(File::from(fd)));
++        Ok(self)
++    }
++
+     /// Ask for transparent huge pages for guest memory.
+     ///
+     /// Advises `MADV_HUGEPAGE` on guest memory, so a host with THP set to
+@@ -419,6 +442,9 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
+ 
+     #[cfg(feature = "aws-nitro")]
+     if let PayloadKind::Nitro(nitro_config) = payload.kind {
++        if builder_cfg.guest_ram_file.is_some() {
++            return Err(VmmError::InvalidParam());
++        }
+         let enclave = nitro_config
+             .into_enclave(vcpus_count, ram_mib as usize)
+             .map_err(|e| VmmError::MissingConfig(e.to_string()))?;
+@@ -505,6 +531,10 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
+     vm_resources.reset_exit_code = builder_cfg.reset_exit_code;
+     vm_resources.invariant_tsc = builder_cfg.invariant_tsc;
+     vm_resources.split_irqchip = builder_cfg.split_irqchip;
++    #[cfg(unix)]
++    {
++        vm_resources.guest_ram_file = builder_cfg.guest_ram_file;
++    }
+     #[cfg(target_os = "linux")]
+     {
+         vm_resources.transparent_huge_pages = builder_cfg.transparent_huge_pages;
+@@ -590,3 +620,25 @@ fn build_vm(builder_cfg: VmmBuilder<'_>) -> Result<Vmm<'_>, VmmError> {
+         _lifetime: PhantomData,
+     })
+ }
++
++#[cfg(all(test, unix, not(feature = "tee")))]
++mod tests {
++    use super::*;
++    use std::os::fd::AsFd;
++    use vmm_sys_util::tempfile::TempFile;
++
++    #[test]
++    fn guest_ram_fd_duplicates_the_descriptor() {
++        let file = TempFile::new().unwrap();
++        let builder = VmmBuilder::new()
++            .guest_ram_fd(file.as_file().as_fd())
++            .unwrap();
++        let duplicate = builder.guest_ram_file.unwrap();
++        assert_ne!(duplicate.as_raw_fd(), file.as_file().as_raw_fd());
++        drop(file);
++        // SAFETY: the duplicate owns a live descriptor.
++        let flags = unsafe { libc::fcntl(duplicate.as_raw_fd(), libc::F_GETFD) };
++        assert!(flags >= 0);
++        assert_ne!(flags & libc::FD_CLOEXEC, 0);
++    }
++}
+diff --git a/src/libkrun/src/vmm/builder.rs b/src/libkrun/src/vmm/builder.rs
+index 7d4f1656..36af7902 100644
+--- a/src/libkrun/src/vmm/builder.rs
++++ b/src/libkrun/src/vmm/builder.rs
+@@ -96,7 +96,7 @@ use utils::eventfd::EventFd;
+ use utils::worker_message::RECLAIM_BLOCK_SIZE;
+ use utils::worker_message::WorkerMessage;
+ use vm_memory::Bytes;
+-#[cfg(all(feature = "vhost-user", target_os = "linux"))]
++#[cfg(unix)]
+ use vm_memory::FileOffset;
+ use vm_memory::GuestMemoryRegion;
+ #[cfg(all(
+@@ -603,11 +603,7 @@ pub enum Payload {
+         not(target_os = "windows")
+     ))]
+     KernelMmap,
+-    #[cfg(any(
+-        target_arch = "aarch64",
+-        target_arch = "riscv64",
+-        target_os = "windows"
+-    ))]
++    #[cfg(not(feature = "tee"))]
+     KernelCopy,
+     #[cfg(not(target_os = "windows"))]
+     ExternalKernel(ExternalKernel),
+@@ -651,7 +647,11 @@ pub fn choose_payload(vm_resources: &VmResources) -> Result<Payload, StartMicrov
+         return Ok(Payload::Tee);
+ 
+         #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
+-        return Ok(Payload::KernelMmap);
++        return Ok(if vm_resources.guest_ram_file.is_some() {
++            Payload::KernelCopy
++        } else {
++            Payload::KernelMmap
++        });
+ 
+         #[cfg(any(
+             target_arch = "aarch64",
+@@ -865,6 +865,8 @@ pub fn build_microvm(
+         &fs_shm_sizes,
+         gpu_shm_size,
+         use_vhost_user,
++        #[cfg(unix)]
++        vm_resources.guest_ram_file.as_ref(),
+         &payload,
+         #[cfg(target_os = "macos")]
+         ram_in_blocks,
+@@ -1834,11 +1836,7 @@ pub fn load_payload(
+     payload: &Payload,
+ ) -> std::result::Result<LoadedPayload, StartMicrovmError> {
+     match payload {
+-        #[cfg(any(
+-            target_arch = "aarch64",
+-            target_arch = "riscv64",
+-            target_os = "windows"
+-        ))]
++        #[cfg(not(feature = "tee"))]
+         Payload::KernelCopy => {
+             let (kernel_entry_addr, kernel_host_addr, kernel_guest_addr, kernel_size) =
+                 if let Some(kernel_bundle) = kernel_bundle {
+@@ -1861,8 +1859,8 @@ pub fn load_payload(
+                 ));
+             }
+             guest_mem
+-                .write(kernel_data, GuestAddress(kernel_guest_addr))
+-                .unwrap();
++                .write_slice(kernel_data, GuestAddress(kernel_guest_addr))
++                .map_err(|_| StartMicrovmError::KernelDoesNotFit(kernel_guest_addr, kernel_size))?;
+             Ok(LoadedPayload {
+                 guest_mem,
+                 entry_addr: GuestAddress(kernel_entry_addr),
+@@ -2098,6 +2096,37 @@ fn map_ram_in_blocks(
+     }
+ }
+ 
++#[cfg(unix)]
++fn map_shared_ram(
++    file: &Arc<File>,
++    regions: &[(GuestAddress, usize)],
++    firmware: Option<GuestAddress>,
++) -> Result<GuestMemoryMmap, StartMicrovmError> {
++    let mut offset = 0;
++    let mut ranges = Vec::with_capacity(regions.len());
++    for &(addr, size) in regions {
++        let backing = (Some(addr) != firmware).then(|| {
++            let start = offset;
++            offset += size as u64;
++            FileOffset::from_arc(Arc::clone(file), start)
++        });
++        ranges.push((addr, size, backing));
++    }
++    let len = file
++        .metadata()
++        .map_err(|e| {
++            StartMicrovmError::GuestMemoryMmap(format!("failed to stat guest RAM file: {e}"))
++        })?
++        .len();
++    if len < offset {
++        return Err(StartMicrovmError::GuestMemoryMmap(format!(
++            "guest RAM file is too small: {len} bytes, need {offset}"
++        )));
++    }
++    GuestMemoryMmap::from_ranges_with_files(&ranges)
++        .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))
++}
++
+ #[allow(clippy::too_many_arguments)]
+ pub fn create_guest_memory(
+     mem_size: usize,
+@@ -2112,6 +2141,7 @@ pub fn create_guest_memory(
+     fs_shm_sizes: &[Option<usize>],
+     gpu_shm_size: Option<usize>,
+     use_vhost_user: bool,
++    #[cfg(unix)] guest_ram_file: Option<&Arc<File>>,
+     payload: &Payload,
+     #[cfg(target_os = "macos")] ram_in_blocks: bool,
+     #[cfg(target_os = "linux")] transparent_huge_pages: bool,
+@@ -2150,7 +2180,7 @@ pub fn create_guest_memory(
+             let fw: Option<(u64, usize)> = None;
+             arch::arch_memory_regions(mem_size, None, 0, external_kernel.initramfs_size, fw)
+         }
+-        #[cfg(target_os = "windows")]
++        #[cfg(not(feature = "tee"))]
+         Payload::KernelCopy => arch::arch_memory_regions(mem_size, None, 0, 0, None),
+         #[cfg(feature = "tee")]
+         Payload::Tee => {
+@@ -2204,7 +2234,20 @@ pub fn create_guest_memory(
+     #[cfg(not(feature = "gpu"))]
+     let _ = gpu_shm_size;
+ 
+-    let _ = use_vhost_user;
++    #[cfg(unix)]
++    if guest_ram_file.is_some() {
++        if use_vhost_user {
++            return Err(StartMicrovmError::GuestMemoryMmap(
++                "guest RAM file is incompatible with vhost-user".into(),
++            ));
++        }
++        #[cfg(target_os = "macos")]
++        if ram_in_blocks {
++            return Err(StartMicrovmError::GuestMemoryMmap(
++                "the macOS balloon would replace the guest RAM file mapping".into(),
++            ));
++        }
++    }
+ 
+     let guest_mem = if use_vhost_user {
+         #[cfg(all(feature = "vhost-user", target_os = "linux"))]
+@@ -2259,8 +2302,19 @@ pub fn create_guest_memory(
+         #[cfg(not(all(feature = "vhost-user", target_os = "linux")))]
+         unreachable!()
+     } else {
+-        GuestMemoryMmap::from_ranges(&arch_mem_regions)
+-            .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?
++        let anonymous = || {
++            GuestMemoryMmap::from_ranges(&arch_mem_regions)
++                .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))
++        };
++        #[cfg(unix)]
++        if let Some(file) = guest_ram_file {
++            let firmware = _firmware_size.map(|_| GuestAddress(arch_mem_info.firmware_addr));
++            map_shared_ram(file, &arch_mem_regions, firmware)?
++        } else {
++            anonymous()?
++        }
++        #[cfg(windows)]
++        anonymous()?
+     };
+ 
+     #[cfg(target_os = "linux")]
+@@ -2867,6 +2921,103 @@ pub mod tests {
+     use super::*;
+     use crate::vmm::vmm_config::kernel_bundle::KernelBundle;
+ 
++    #[cfg(all(target_os = "linux", target_arch = "x86_64", not(feature = "tee")))]
++    #[test]
++    fn shared_ram_includes_the_bundled_kernel() {
++        use std::os::unix::fs::FileExt;
++        use vmm_sys_util::tempfile::TempFile;
++
++        let data = [42u8; 4096];
++        let kernel = KernelBundle {
++            host_addr: data.as_ptr() as u64,
++            guest_addr: 0x100000,
++            entry_addr: 0x100000,
++            size: data.len(),
++        };
++        let file = Arc::new(TempFile::new().unwrap().into_file());
++        file.set_len(64 << 20).unwrap();
++        let mut resources = VmResources::default();
++        resources.kernel_bundle = Some(kernel);
++        resources.guest_ram_file = Some(Arc::clone(&file));
++        let payload = choose_payload(&resources).unwrap();
++        let kernel = resources.kernel_bundle.as_ref().unwrap();
++        let _memory = create_guest_memory(
++            64,
++            Some(kernel),
++            None,
++            &[],
++            None,
++            false,
++            Some(&file),
++            &payload,
++            false,
++        )
++        .unwrap();
++        let mut bytes = [0; 4096];
++        file.read_exact_at(&mut bytes, kernel.guest_addr).unwrap();
++        assert_eq!(bytes, data);
++    }
++
++    #[cfg(unix)]
++    #[test]
++    fn shared_ram_packs_regions_around_firmware_and_gaps() {
++        use std::os::unix::fs::FileExt;
++        use vmm_sys_util::tempfile::TempFile;
++
++        const SIZE: usize = 1 << 20;
++        let file = Arc::new(TempFile::new().unwrap().into_file());
++        let first = GuestAddress(0);
++        let firmware = GuestAddress(2 * SIZE as u64);
++        let last = GuestAddress(4 * SIZE as u64);
++        let regions = [(first, SIZE), (firmware, SIZE), (last, SIZE)];
++        file.set_len(2 * SIZE as u64 - 1).unwrap();
++        assert!(matches!(
++            map_shared_ram(&file, &regions, Some(firmware)),
++            Err(StartMicrovmError::GuestMemoryMmap(msg)) if msg.contains("too small")
++        ));
++
++        file.set_len(2 * SIZE as u64).unwrap();
++        let ram = map_shared_ram(&file, &regions, Some(firmware)).unwrap();
++        file.write_all_at(&[42], 0).unwrap();
++        let mut byte = [0];
++        ram.read_slice(&mut byte, first).unwrap();
++        assert_eq!(byte, [42]);
++        ram.write_slice(&[7], last).unwrap();
++        ram.write_slice(&[8], firmware).unwrap();
++        file.read_exact_at(&mut byte, SIZE as u64).unwrap();
++        assert_eq!(byte, [7]);
++    }
++
++    #[cfg(all(unix, not(feature = "tee")))]
++    #[test]
++    fn shared_ram_rejects_conflicting_mappings() {
++        use vmm_sys_util::tempfile::TempFile;
++
++        let file = Arc::new(TempFile::new().unwrap().into_file());
++        file.set_len(64 << 20).unwrap();
++        let create = |vhost, blocks| {
++            create_guest_memory(
++                64,
++                None,
++                None,
++                &[],
++                None,
++                vhost,
++                Some(&file),
++                &Payload::Empty,
++                blocks,
++            )
++        };
++        assert!(create(false, false).is_ok());
++        assert!(
++            matches!(create(true, false), Err(StartMicrovmError::GuestMemoryMmap(msg)) if msg.contains("vhost-user"))
++        );
++        #[cfg(target_os = "macos")]
++        assert!(
++            matches!(create(false, true), Err(StartMicrovmError::GuestMemoryMmap(msg)) if msg.contains("balloon"))
++        );
++    }
++
+     #[allow(unused)]
+     fn default_guest_memory(
+         mem_size_mib: usize,
+@@ -2892,6 +3043,7 @@ pub mod tests {
+             &[],
+             None,
+             false,
++            None,
+             &Payload::Empty,
+             #[cfg(target_os = "macos")]
+             false,
+@@ -2912,6 +3064,7 @@ pub mod tests {
+             &[Some(1), None, Some(1)],
+             Some(1),
+             false,
++            None,
+             &Payload::Empty,
+             #[cfg(any(target_os = "macos", target_os = "linux"))]
+             false,
+@@ -2947,7 +3100,7 @@ pub mod tests {
+     fn test_create_guest_memory_advises_huge_pages_only_when_asked() {
+         for thp in [true, false] {
+             let (guest_memory, _info, _shm_manager, _payload_config) =
+-                create_guest_memory(64, None, None, &[], None, false, &Payload::Empty, thp)
++                create_guest_memory(64, None, None, &[], None, false, None, &Payload::Empty, thp)
+                     .unwrap();
+             let smaps = std::fs::read_to_string("/proc/self/smaps").unwrap();
+             for region in guest_memory.iter() {
+@@ -2996,6 +3149,7 @@ pub mod tests {
+                 &[],
+                 None,
+                 false,
++                None,
+                 &Payload::Empty,
+                 ram_in_blocks,
+             )
+@@ -3013,8 +3167,18 @@ pub mod tests {
+     #[test]
+     #[cfg(target_os = "macos")]
+     fn test_ram_that_cant_be_mapped_in_blocks_is_reported() {
+-        let (guest_memory, info, _shm_manager, _payload_config) =
+-            create_guest_memory(64, None, None, &[], None, false, &Payload::Empty, false).unwrap();
++        let (guest_memory, info, _shm_manager, _payload_config) = create_guest_memory(
++            64,
++            None,
++            None,
++            &[],
++            None,
++            false,
++            None,
++            &Payload::Empty,
++            false,
++        )
++        .unwrap();
+ 
+         let mut asked = None;
+         let in_blocks = map_ram_in_blocks(&guest_memory, &info, |_, ram| {
+diff --git a/src/libkrun/src/vmm/linux/vstate.rs b/src/libkrun/src/vmm/linux/vstate.rs
+index c0064595..7f329fd2 100644
+--- a/src/libkrun/src/vmm/linux/vstate.rs
++++ b/src/libkrun/src/vmm/linux/vstate.rs
+@@ -2055,6 +2055,7 @@ mod tests {
+             &[],
+             None,
+             false,
++            None,
+             &Payload::Empty,
+             false,
+             #[cfg(feature = "tee")]
+diff --git a/src/libkrun/src/vmm/resources.rs b/src/libkrun/src/vmm/resources.rs
+index 049e67cc..91a3a156 100644
+--- a/src/libkrun/src/vmm/resources.rs
++++ b/src/libkrun/src/vmm/resources.rs
+@@ -3,7 +3,7 @@
+ 
+ //#![deny(warnings)]
+ 
+-#[cfg(feature = "tee")]
++#[cfg(unix)]
+ use std::fs::File;
+ #[cfg(feature = "tee")]
+ use std::io::BufReader;
+@@ -13,6 +13,8 @@ use std::os::fd::RawFd;
+ use std::os::windows::raw::HANDLE;
+ #[cfg(feature = "tee")]
+ use std::path::PathBuf;
++#[cfg(unix)]
++use std::sync::Arc;
+ 
+ #[cfg(feature = "tee")]
+ use serde::{Deserialize, Serialize};
+@@ -120,6 +122,9 @@ pub struct VmResources {
+     pub invariant_tsc: bool,
+     /// Whether to enable split irqchip
+     pub split_irqchip: bool,
++    /// Shared backing file for guest RAM.
++    #[cfg(unix)]
++    pub guest_ram_file: Option<Arc<File>>,
+     /// Whether to ask for transparent huge pages for guest memory (Linux).
+     #[cfg(target_os = "linux")]
+     pub transparent_huge_pages: bool,
+@@ -281,6 +286,8 @@ mod tests {
+             split_irqchip: false,
+             #[cfg(target_os = "linux")]
+             transparent_huge_pages: false,
++            #[cfg(unix)]
++            guest_ram_file: None,
+             acpi_enabled: false,
+             serial_consoles: Vec::new(),
+             kernel_console: None,
+-- 
+2.54.0 (Apple Git-157)
+
