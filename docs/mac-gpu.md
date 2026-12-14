@@ -184,9 +184,11 @@ and never captures). Checked: at boot the processes that list codecs get the hos
 - Recording is not reliable yet: `cameracaptured` does not always choose the Mac's encoder. In 2
   of 5 recordings it did and the movie played; in the others it took iOS's software H.264 encoder
   (`H264SW.videocodec`), which faults in `cameracaptured` or `videocodecd` (a null read) or
-  leaves a movie Photos cannot play, as in the VZ mode. A later recording in the same
-  `cameracaptured` did not open a session on the host at all. Why it chooses (and whether the
-  software encoder's fault is ikernel's) is the next thing to find.
+  leaves a movie Photos cannot play. That fault is older than the paravirtual codecs: on the
+  commit before them, 3 recordings of 3 in the GPU mode faulted at the same two addresses and
+  none was saved (10 faults, `cameracaptured` restarted each time). A later recording in the
+  same `cameracaptured` did not open a session on the host at all. Why it chooses, and why the
+  software encoder faults here, are the next things to find.
 - The wallpaper shows white bands and lines in the GPU mode (as before this work).
 - gpu-host trusts the VM to name its own RAM (loopback TCP or the VM's own socket).
 - The GPU mode is 2 GiB more memory (the huge pages) and ~53 MB more app (`Resources/gpu`);
