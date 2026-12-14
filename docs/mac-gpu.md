@@ -125,7 +125,8 @@ network device.
 | Launch to Home Screen | ~25 s, surfaces in place |
 | 2 s drags | 144–150 frames each, no `held > 5 s` |
 | Camera from a movie, a photo | preview, photo saved and shown |
-| Shutdown (27044) | guest powers off, `krun-vm` exits 0, gpu-host ends |
+| Network (gvproxy) | DHCP lease 192.168.127.2 from 192.168.127.1; iOS reaches Apple's servers (QUIC on 443) |
+| Shutdown (27044) | guest powers off, `krun-vm` exits 0, gpu-host and gvproxy end |
 
 **In the app.** Settings → General → "Use the Mac's GPU (experimental)" (`vmGPU`) runs `krun-vm`
 from the app bundle (`GuestVM.swift`'s `GPUBoot`): `tools/mac-panel/bundle-gpu.sh` copies in
@@ -152,8 +153,6 @@ private range (`fileport::kPrivate`): a low one is a guest's to take.
   macOS asks once, and until it is answered the read waits and the preview stays black.
 - Videos record and save but do not play, as in the VZ mode (`KNOWN-ISSUES.md`: no hardware
   video encoder). reims-vgpu's paravirtual VideoToolbox over the Mac's encoder would be the way.
-- **Network on libkrun not yet checked in a boot.** gvproxy is built and bundled (when
-  `build/gvproxy` exists) and passed to `krun-vm`, but no boot with it has run yet.
 - One huge page for all clients: no per-process isolation of the region; gpu-host trusts the VM
   to name its own RAM (loopback TCP or the VM's own socket). Both are spike shortcuts.
 - The GPU mode is 2 GiB more memory (the huge pages) and ~53 MB more app (`Resources/gpu`);
