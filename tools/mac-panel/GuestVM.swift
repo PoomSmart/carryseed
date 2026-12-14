@@ -391,6 +391,9 @@ private final class GPUBoot {
             var env = ProcessInfo.processInfo.environment
             env["HOME"] = home.path
             env["TMPDIR"] = home.path
+            // The guest's network: gvproxy's NAT, where the bundle has it (bundle-gpu.sh).
+            let gvproxy = bin.appendingPathComponent("gvproxy")
+            env["CARRYSEED_GVPROXY"] = FileManager.default.isExecutableFile(atPath: gvproxy.path) ? gvproxy.path : nil
             vm.environment = env
             vm.executableURL = bin.appendingPathComponent("krun-vm")
             // Two 1 GiB huge pages (the GPU region, the surface RAM) come out of the guest's RAM.

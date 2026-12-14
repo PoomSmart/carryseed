@@ -14,17 +14,20 @@ fi
 # The VM: libkrun with our patch, and krun-vm (spikes/mac-gpu/build-libkrun.sh).
 krun_vm="$repo/build/krun-vm"
 krun="$repo/work/src/libkrun/target/release/libkrun.dylib"
+# The guest's network (gvisor-tap-vsock's gvproxy, Apache-2.0), where it is built:
+#   (cd work/src/gvisor-tap-vsock && go build -o ../../../build/gvproxy ./cmd/gvproxy)
+gvproxy="$repo/build/gvproxy"
 loader="$(brew --prefix vulkan-loader)/lib/libvulkan.1.dylib"
 driver="$(brew --prefix mesa)/lib/libvulkan_kosmickrisp.dylib"
 for file in "$krun_vm" "$krun" "$loader" "$driver"; do
     if [ ! -f "$file" ]; then echo "Skipping Mac GPU: missing $file" >&2; exit 0; fi
 done
 mkdir -p "$gpu/bin" "$gpu/lib"
-python3 - "$gpu" "$dist" "$krun_vm" "$krun" "$loader" "$driver" <<'PY'
+python3 - "$gpu" "$dist" "$krun_vm" "$krun" "$loader" "$driver" "$gvproxy" <<'PY'
 from pathlib import Path
 import re, shutil, subprocess, sys
 
-gpu, dist, krun_vm, krun, loader, driver = map(Path, sys.argv[1:])
+gpu, dist, krun_vm, krun, loader, driver, gvproxy = map(Path, sys.argv[1:])
 ours = (dist, krun_vm.parent, krun.parent)
 sources = {}
 projects = {}
@@ -74,12 +77,14 @@ def bundle(src, directory):
 
 for binary in (krun_vm, dist / "bin/gpu-host", dist / "bin/reims-vgpu-compile"):
     bundle(binary, "bin")
+if gvproxy.is_file():
+    bundle(gvproxy, "bin")
 for library in (dist / "lib/libreims_vgpu.dylib", krun, loader, driver):
     bundle(library, "lib")
 
 # Use the installed keg's formula, not the current Homebrew catalog.
 with (gpu / "LICENSES.txt").open("w") as out:
-    for project in ("reims-vgpu", "metal2vulkan", "libkrun"):
+    for project in ("reims-vgpu", "metal2vulkan", "libkrun") + (("gvisor-tap-vsock",) if gvproxy.is_file() else ()):
         print("==", project, file=out)
         print((Path("../../work/src") / project / "LICENSE").read_text(), file=out)
     for text in sorted(Path("../../work/src/reims-vgpu/LICENSES").glob("*.txt")):

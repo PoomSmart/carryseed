@@ -31,4 +31,9 @@ mkdir -p "$repo/build"
 xcrun clang -O2 -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-non-prototype \
     -Wl,-headerpad_max_install_names "$here/krun-vm.c" -o "$repo/build/krun-vm"
 codesign -f -s - --entitlements "$repo/tools/mac-panel/hypervisor.entitlements" "$repo/build/krun-vm"
-echo "$src/target/release/libkrun.dylib $repo/build/krun-vm"
+# The guest's network: gvproxy (gvisor-tap-vsock, Apache-2.0), which krun-vm starts with
+# CARRYSEED_GVPROXY=PATH.
+net="$repo/work/src/gvisor-tap-vsock"
+[ -d "$net/.git" ] || git clone -q --depth 1 https://github.com/containers/gvisor-tap-vsock.git "$net"
+(cd "$net" && go build -o "$repo/build/gvproxy" ./cmd/gvproxy)
+echo "$src/target/release/libkrun.dylib $repo/build/krun-vm $repo/build/gvproxy"

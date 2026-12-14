@@ -114,7 +114,11 @@ kernel puts them: no NUMA node. ikernel dials `vsock:2:5555`, which libkrun join
 socket (the same stream and pages as `tcp:`); the service's ports and 27044 (shutdown) are
 Unix sockets beside it, reached as Virtualization.framework's vsock is, through the guest's
 vsock relay. The process that runs libkrun must ignore SIGPIPE: a write to a socket the Mac side
-closed otherwise ends the VM. The VM has no network device yet (`vm/init` runs without one).
+closed otherwise ends the VM. The network is gvproxy's NAT (gvisor-tap-vsock, Apache-2.0, as
+podman uses on macOS): with `CARRYSEED_GVPROXY=PATH`, `krun-vm` starts `gvproxy -listen-vfkit
+unixgram://SOCK -ssh-port -1` and adds a virtio-net device over it (`krun_add_net_unixgram`,
+`NET_FLAG_VFKIT`); the guest's DHCP gets 192.168.127.2. Without it `vm/init` runs with no
+network device.
 
 | Check (libkrun, Apple M6) | Result |
 | --- | --- |
@@ -148,9 +152,8 @@ private range (`fileport::kPrivate`): a low one is a guest's to take.
   macOS asks once, and until it is answered the read waits and the preview stays black.
 - Videos record and save but do not play, as in the VZ mode (`KNOWN-ISSUES.md`: no hardware
   video encoder). reims-vgpu's paravirtual VideoToolbox over the Mac's encoder would be the way.
-- **No network on libkrun.** iOS runs offline in the GPU mode. libkrun's virtio-net wants a
-  user-space proxy on the Mac (gvproxy or passt over `krun_add_net_unixstream`); TSI needs its own
-  guest kernel patches.
+- **Network on libkrun not yet checked in a boot.** gvproxy is built and bundled (when
+  `build/gvproxy` exists) and passed to `krun-vm`, but no boot with it has run yet.
 - One huge page for all clients: no per-process isolation of the region; gpu-host trusts the VM
   to name its own RAM (loopback TCP or the VM's own socket). Both are spike shortcuts.
 - The GPU mode is 2 GiB more memory (the huge pages) and ~53 MB more app (`Resources/gpu`);

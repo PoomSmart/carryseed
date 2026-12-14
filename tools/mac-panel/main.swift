@@ -1312,7 +1312,7 @@ private final class Settings: NSObject {
                 let gpu = NSButton(checkboxWithTitle: "Use the Mac's GPU (experimental)",
                                    target: self, action: #selector(changeGPU))
                 gpu.state = UserDefaults.standard.bool(forKey: "vmGPU") ? .on : .off
-                gpu.toolTip = "Runs the VM under libkrun so iOS draws with this Mac's GPU. Uses 2 GiB more memory and has no network yet."
+                gpu.toolTip = "Runs the VM under libkrun so iOS draws with this Mac's GPU. Uses 2 GiB more memory."
                 rows.append([NSGridCell.emptyContentView, gpu])
             }
             rows += [

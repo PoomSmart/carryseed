@@ -9,7 +9,8 @@
 // in it wherever the guest's kernel puts them. ikernel reaches gpu-host through vsock port 5555,
 // which libkrun joins to SOCKETS-DIR/gpu.sock; the service's ports (27042 panel ... 27046 camera)
 // and 27044 (shutdown) are SOCKETS-DIR/PORT.sock, which the Mac side connects to, as to the
-// Virtualization.framework VM's vsock. The VM's console goes to CONSOLE (SOCKETS-DIR/console.log).
+// Virtualization.framework VM's vsock. With CARRYSEED_GVPROXY=PATH, gvproxy (gvisor-tap-vsock,
+// podman's network on macOS) gives the guest a NAT network: virtio-net over SOCKETS-DIR/net.sock. The VM's console goes to CONSOLE (SOCKETS-DIR/console.log).
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -97,6 +98,30 @@ int main(int argc, char** argv) {
     return 1;
   }
 
+  // The network, before the VM: gvproxy's DHCP gives eth0 192.168.127.2, its DNS the Mac's.
+  pid_t net = 0;
+  char net_sock[1024];
+  snprintf(net_sock, sizeof net_sock, "%s/net.sock", dir);
+  const char* gvproxy = getenv("CARRYSEED_GVPROXY");
+  if (gvproxy && *gvproxy) {
+    char listen[1100];
+    snprintf(listen, sizeof listen, "unixgram://%s", net_sock);
+    unlink(net_sock);
+    char* net_argv[] = {(char*)gvproxy, "-listen-vfkit", listen, "-ssh-port", "-1", NULL};
+    if ((errno = posix_spawn(&net, gvproxy, NULL, NULL, net_argv, environ)) != 0) {
+      perror("krun-vm: gvproxy");
+      kill(host, SIGTERM);
+      return 1;
+    }
+    for (int i = 0; i < 100 && stat(net_sock, &st) != 0; i++) usleep(100000);
+    if (stat(net_sock, &st) != 0) {
+      fprintf(stderr, "krun-vm: gvproxy did not listen on %s\n", net_sock);
+      kill(net, SIGTERM);
+      kill(host, SIGTERM);
+      return 1;
+    }
+  }
+
   // krun_start_enter() exits this process when the guest powers off: a watcher ends gpu-host
   // then, as it does if this process dies any other way.
   int alive[2];
@@ -107,9 +132,11 @@ int main(int argc, char** argv) {
     char byte;
     while (read(alive[0], &byte, 1) != 0 && errno == EINTR) {
     }
+    if (net) kill(net, SIGTERM);
     kill(host, SIGTERM);
     for (int i = 0; i < 30 && waitpid(host, NULL, WNOHANG) == 0; i++) usleep(100000);
     kill(host, SIGKILL);
+    if (net) kill(net, SIGKILL);
     _exit(0);
   }
   close(alive[0]);
@@ -135,6 +162,11 @@ int main(int argc, char** argv) {
   CALL(krun_disable_implicit_init, ctx);
   CALL(krun_add_disk2, ctx, "root", rootfs, 0 /* KRUN_DISK_FORMAT_RAW */, true);
   CALL(krun_add_disk2, ctx, "data", data, 0, false);
+  if (net) {
+    uint8_t mac[6] = {0x5a, 0x94, 0xef, 0xe4, 0x0c, 0xee};
+    const uint32_t features = 1u << 0 | 1u << 1 | 1u << 7 | 1u << 10 | 1u << 11 | 1u << 14;  // COMPAT_NET_FEATURES
+    CALL(krun_add_net_unixgram, ctx, net_sock, -1, mac, features, 1u /* NET_FLAG_VFKIT */);
+  }
   CALL(krun_disable_implicit_vsock, ctx);
   CALL(krun_add_vsock, ctx, 0u);  // no TSI: the guest's kernel is our own
   CALL(krun_add_vsock_port2, ctx, 5555u, sock, false);
