@@ -39,6 +39,13 @@
 // retry only when the full set changes, including after a refusal. API 34 can update a live
 // session with setThreads. API 33 needs a new session.
 #pragma once
+#if !defined(__ANDROID__) && !defined(IDROID_FRAME_HINT_TEST)
+#include <stdint.h>
+struct FrameHint {
+  explicit FrameHint(void (*)(const char*, ...)) {}
+  void report(int64_t, int64_t) {}
+};
+#else
 #include <dirent.h>
 #include <dlfcn.h>
 #include <fcntl.h>
@@ -331,3 +338,4 @@ class FrameHint {
   int64_t since_ = 0;
   std::vector<int64_t> times_;
 };
+#endif

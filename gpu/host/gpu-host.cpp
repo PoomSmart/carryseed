@@ -4,6 +4,9 @@
 //
 //   gpu-host [-v] [--display RELAY [--mode WxH]] [--surface-ram MiB] SOCKET
 //                                                   ("@name": the abstract namespace)
+//   gpu-host --tcp PORT --guest-ram FILE [--guest-ram-base 0x40000000]
+//
+// TCP trusts the VM to name its own RAM. Use only on an isolated network.
 //
 // It holds reims-vgpu's graphics device (libreims_vgpu, on this host's Vulkan) and does for
 // each guest process what the guest's accelerator kext does on a Mac: the device's start, the
@@ -42,8 +45,10 @@
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
+#ifdef __linux__
 #include <sched.h>
 #include <sys/resource.h>
+#endif
 #include <fcntl.h>
 #include <poll.h>
 #include <pthread.h>
@@ -58,8 +63,12 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#ifdef __linux__
 #include <sys/syscall.h>
+#endif
 #include <unistd.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <unwind.h>
 
 #include <algorithm>
@@ -100,6 +109,7 @@
 // SIGUSR2: every thread's frames (module + offset), for a call that never comes back from the
 // library or the driver. Each thread writes its own, one at a time.
 namespace threads {
+#ifdef __linux__
 const int kSignal = SIGRTMIN + 7;
 std::atomic<int> g_pending{0};
 
@@ -160,6 +170,10 @@ void install() {
   sa.sa_flags = SA_RESTART;
   sigaction(kSignal, &sa, nullptr);
 }
+#else
+void install() {}
+void dump_all() {}
+#endif
 }  // namespace threads
 
 namespace {
@@ -288,6 +302,7 @@ bool peer_gone(int fd) {
 // frame gets the render priority, and on a heterogeneous CPU the performance cores. The ADPF
 // session those threads report their frames to is FrameHint's (frame_hint.hpp), which keeps the
 // process's one session and times each frame from the compositor's swap to the window's picture.
+#ifdef __linux__
 struct GpuPerf {
   bool has_p_cores = false;
   int p_cpus = 0;
@@ -414,6 +429,12 @@ struct GpuPerf {
   }
 };
 
+#else
+struct GpuPerf {
+  void init() {}
+  void apply_placement() {}
+};
+#endif
 struct Queue {
   RgfxQueueCreate create;
   uint64_t last_producer = 0;  // the completion ring's producer at the last look
@@ -480,12 +501,41 @@ struct Client {
   uint64_t posted_buffers = 0, posted_bytes = 0, passes = 0, computes = 0, blits = 0, draws = 0, dispatches = 0;
 };
 
+static std::atomic<bool> started{false};
+int guest_ram = -1;
+uint64_t guest_base = 0x40000000;
+bool tcp() { return guest_ram >= 0; }
+
 class Host {
  public:
-  bool start(DisplayOut* display, uint64_t surface_ram_bytes) {
+  // Publish only a fully initialized device. Other connections can arrive before Hello.
+  bool hello(uint64_t phys) {
+    std::lock_guard<std::mutex> hold(start_lock_);
+    constexpr uint64_t size = gpulink::kRegionBytes;
+    if (region_phys_) return phys == region_phys_ && started.load();
+    if (!phys || phys < guest_base || phys % size) return false;
+    uint64_t offset = phys - guest_base;
+    struct stat st{};
+    if (fstat(guest_ram, &st) || st.st_size < static_cast<off_t>(size) ||
+        offset > static_cast<uint64_t>(st.st_size) - size)
+      return false;
+    void* at = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, guest_ram, static_cast<off_t>(offset));
+    if (at == MAP_FAILED) {
+      say("guest RAM mmap: %s", strerror(errno));
+      return false;
+    }
+    // The library may retain the mapping until exit, even after a failed start.
+    region_phys_ = phys;
+    if (!start(nullptr, 0, at)) return false;
+    started.store(true);
+    return true;
+  }
+
+  bool start(DisplayOut* display, uint64_t surface_ram_bytes, void* region = nullptr) {
     display_out_ = display;
     RvgMemoryRange ram_range = {};
     RvgMemoryMap ram_map = {&ram_range, 1};
+#ifdef __linux__
     if (surface_ram_bytes) {
       // The surfaces' memory: a file ikernel's processes map their surfaces from, all of it
       // mapped here for the device, for as long as the process lives.
@@ -505,6 +555,7 @@ class Host {
         ram_range.host_address = at;
       }
     }
+#endif
     RvgGraphicsCallbacks cb = {};
     cb.struct_size = sizeof cb;
     cb.ctx = this;
@@ -512,6 +563,8 @@ class Host {
     RvgGraphicsDeviceConfig config = {};
     config.struct_size = sizeof config;
     config.callbacks = &cb;
+    config.region_base = region;
+    config.region_length = region ? gpulink::kRegionBytes : 0;
     config.guest_arch = RVG_GUEST_ARCH_ARM64;
     // The display's window, the image reader's: the library draws what is presented into it.
     RvgWindowConfig window = {};
@@ -531,6 +584,7 @@ class Host {
       return false;
     }
     region_ = static_cast<volatile uint8_t*>(rvg_graphics_device_region(device_, &size_));
+    if (region && (region_ != region || size_ != gpulink::kRegionBytes)) return false;
     // The framebuffer driver's start (ReimsGraphics::start): the device checked, reset, its
     // features taken, the control rings' counts taken as they stand, then the driver ready.
     if (read_reg(RGFX_REG_MAGIC) != RGFX_MAGIC || read_reg(RGFX_REG_VERSION) != RGFX_VERSION) {
@@ -562,11 +616,12 @@ class Host {
     taken_ = (static_cast<uint64_t>(read_reg(RGFX_REG_DRIVER_FEATURES_HI)) << 32) |
              read_reg(RGFX_REG_DRIVER_FEATURES_LO);
     arm_control();
-    region_fd_ = find_region_file();
-    if (region_fd_ < 0) {
+#ifdef __linux__
+    if (!tcp() && (region_fd_ = find_region_file()) < 0) {
       say("the region's file is not among this process's");
       return false;
     }
+#endif
     const uint64_t end = (size_ - RGFX_CURSOR_SPAN) & ~(kPage - 1);
     free_[RGFX_CONTEXT_ALLOCATIONS_OFFSET] = end - RGFX_CONTEXT_ALLOCATIONS_OFFSET;
     perf_.init();
@@ -596,22 +651,33 @@ class Host {
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
     std::vector<uint8_t> struct_out;
     for (;;) {
-      ssize_t n;
-      do n = recv(fd, packet.data(), packet.size(), 0);
-      while (n < 0 && errno == EINTR);
-      if (n <= 0) break;
-      gpulink::Request rq;
-      if (static_cast<size_t>(n) < sizeof rq) break;
-      memcpy(&rq, packet.data(), sizeof rq);
+      gpulink::Request rq{};
+      const size_t header = tcp() ? sizeof rq : gpulink::kUnixHeader;
+      if (tcp()) {
+        if (!gpulink::read_exact(fd, &rq, header) || rq.struct_in_size > gpulink::kStructMax ||
+            !gpulink::read_exact(fd, packet.data() + header, rq.struct_in_size))
+          break;
+      } else {
+        ssize_t n;
+        do n = recv(fd, packet.data(), header + gpulink::kStructMax, 0);
+        while (n < 0 && errno == EINTR);
+        if (n < static_cast<ssize_t>(header)) break;
+        memcpy(&rq, packet.data(), header);
+        if (header + rq.struct_in_size != static_cast<size_t>(n)) break;
+      }
       if (rq.magic != gpulink::kMagic || rq.scalars_in > gpulink::kScalars ||
-          rq.scalars_out > gpulink::kScalars ||
-          sizeof rq + rq.struct_in_size != static_cast<size_t>(n))
+          rq.scalars_out > gpulink::kScalars)
         break;
+      if (tcp() && rq.op != gpulink::kHello && !started.load()) break;
       gpulink::Reply rp = {};
       struct_out.clear();
       int pass_fd = -1;
       switch (rq.op) {
         case gpulink::kHello: {
+          if (tcp() && !hello(rq.region_phys)) {
+            rp.result = kIOReturnBadArgument;
+            break;
+          }
           Record r = {};
           r.magic = kRecordMagic;
           r.wire_version = RGFX_VERSION;
@@ -689,7 +755,7 @@ class Host {
             break;
           }
           rp.scalars_out = rq.scalars_out;
-          rp.result = call(*client, fd, rq, packet.data() + sizeof rq, rp, struct_out);
+          rp.result = call(*client, fd, rq, packet.data() + header, rp, struct_out);
           if (rp.result != kIOReturnSuccess)
             VERBOSE("client %llu: op %u selector %#x -> %#x", (unsigned long long)client->id, rq.op,
                     rq.selector, rp.result);
@@ -877,6 +943,7 @@ class Host {
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
   }
 
+#ifdef __linux__
   // The region's file: the library maps a memfd of its own and hands out the mapping alone,
   // so it is found among this process's files by the mapping's inode.
   int find_region_file() {
@@ -929,6 +996,7 @@ class Host {
     return found;
   }
 
+#endif
   static void raise(void* ctx, uint32_t vector) {
     Host* h = static_cast<Host*>(ctx);
     if (vector != RGFX_CONTROL_VECTOR) return;
@@ -944,12 +1012,16 @@ class Host {
   // queues' rings (RgfxAccelerator::queueInterrupt), which wakes a process's completion thread
   // for a ring whose producer moved and that holds records the process has not taken.
   void service_loop() {
+#ifdef __linux__
     pthread_setname_np(pthread_self(), "gpu-service");
     {
       int32_t tid = static_cast<int32_t>(syscall(SYS_gettid));
       perf_.boost_tid(tid, -8, true);
       perf_.apply_placement();
     }
+#else
+    pthread_setname_np("gpu-service");
+#endif
     const uint64_t data = RGFX_CONTROL_RING_DATA_SIZE;
     uint64_t serviced = 0;
     for (;;) {
@@ -1231,6 +1303,7 @@ class Host {
   // ---- clients -----------------------------------------------------------------------------
 
   static void identify_peer(int fd, Client& c) {
+#ifdef __linux__
     ucred cred = {};
     socklen_t len = sizeof cred;
     if (getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &cred, &len) != 0) return;
@@ -1245,11 +1318,12 @@ class Host {
     c.draws_poster = !strcmp(name, "MercuryPosterEx");
     // backboardd can import the poster before its first present or while the panel is blank.
     c.compositor = !strcmp(name, "backboardd");
+#endif
   }
 
   Client* new_client(int peer) {
     auto c = std::make_unique<Client>();
-    identify_peer(peer, *c);
+    if (!tcp()) identify_peer(peer, *c);
     uint64_t key = 0;
     int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
     if (fd >= 0) {
@@ -1361,7 +1435,11 @@ class Host {
   // until it reads as zero, without holding up other clients' queue completions on lock_.
   void give_block(uint64_t offset, uint64_t bytes) {
     uint8_t* at = const_cast<uint8_t*>(region_) + offset;
-    if (madvise(at, bytes, MADV_REMOVE) != 0) memset(at, 0, bytes);
+#ifdef __linux__
+    // Never punch holes in the VM's RAM file.
+    if (tcp() || madvise(at, bytes, MADV_REMOVE) != 0)
+#endif
+      memset(at, 0, bytes);
     auto next = free_.lower_bound(offset);
     if (next != free_.end() && next->first == offset + bytes) {
       bytes += next->second;
@@ -3205,6 +3283,10 @@ class Host {
   }
 
   static bool send_packet(int fd, const gpulink::Reply& rp, const std::vector<uint8_t>& struct_out, int pass_fd) {
+    if (tcp())
+      return struct_out.size() <= gpulink::kStructMax &&
+             gpulink::write_all(fd, &rp, sizeof rp) &&
+             gpulink::write_all(fd, struct_out.data(), struct_out.size());
     iovec iov[2] = {{const_cast<gpulink::Reply*>(&rp), sizeof rp},
                     {const_cast<uint8_t*>(struct_out.data()), struct_out.size()}};
     msghdr msg = {};
@@ -3226,6 +3308,8 @@ class Host {
     return n == static_cast<ssize_t>(sizeof rp + struct_out.size());
   }
 
+  std::mutex start_lock_;
+  uint64_t region_phys_ = 0;
   RvgGraphicsDevice* device_ = nullptr;
   volatile uint8_t* region_ = nullptr;
   uint64_t size_ = 0;
@@ -3336,8 +3420,6 @@ class Host {
 // Before the host has started (its device made, `started`), a SIGTERM ends it at once, as the
 // signal's default action did: the app sends one where the host has not answered in time (Gpu's
 // start and probe), and a quiesce then could wait on a device creation that does not end.
-static std::atomic<bool> started{false};
-
 static void exit_on_sigterm() {
   sigset_t blocked;
   sigemptyset(&blocked);
@@ -3365,6 +3447,7 @@ static void exit_on_sigterm() {
   }).detach();
 }
 
+#ifdef __linux__
 // --driver DIR: Vulkan through the driver in DIR (libvulkan_freedreno.so, Mesa's Turnip) in
 // place of the device's own, where that is below metal2vulkan's floor. libidroid_vulkan.so
 // beside this program (vulkan_shim.c) is then the Vulkan loader the library opens: its soname is
@@ -3394,16 +3477,32 @@ static bool use_driver(const char* dir) {
   return true;
 }
 
+#endif
 int main(int argc, char** argv) {
   exit_on_sigterm();
   int arg = 1;
   const char* relay = nullptr;
+#ifdef __linux__
   const char* driver = nullptr;
+#endif
+  const char* ram_path = nullptr;
+  const char* port = nullptr;
+  bool base_set = false;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
   for (; arg < argc && argv[arg][0] == '-'; arg++) {
     if (!strcmp(argv[arg], "-v")) {
       g_verbose = true;
+    } else if (!strcmp(argv[arg], "--tcp") && arg + 1 < argc) {
+      port = argv[++arg];
+    } else if (!strcmp(argv[arg], "--guest-ram") && arg + 1 < argc) {
+      ram_path = argv[++arg];
+    } else if (!strcmp(argv[arg], "--guest-ram-base") && arg + 1 < argc) {
+      char* end = nullptr;
+      errno = 0;
+      guest_base = strtoull(argv[++arg], &end, 0);
+      if (errno || end == argv[arg] || *end || argv[arg][0] == '-') return 2;
+      base_set = true;
     } else if (!strcmp(argv[arg], "--display") && arg + 1 < argc) {
       relay = argv[++arg];
     } else if (!strcmp(argv[arg], "--mode") && arg + 1 < argc &&
@@ -3426,8 +3525,10 @@ int main(int argc, char** argv) {
       *value = 0;
       setenv(pair, value + 1, 1);
       free(pair);
+#ifdef __linux__
     } else if (!strcmp(argv[arg], "--driver") && arg + 1 < argc) {
       driver = argv[++arg];
+#endif
     } else if (!strcmp(argv[arg], "--no-batch")) {
       g_batch = false;
     } else if (!strcmp(argv[arg], "--no-frame-hint")) {
@@ -3436,10 +3537,11 @@ int main(int argc, char** argv) {
       break;
     }
   }
-  if (argc - arg != 1) {
+  if (port ? (argc != arg || !ram_path) : (argc - arg != 1 || ram_path || base_set)) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
             "                [--no-frame-hint] [--driver DIR] SOCKET\n"
+            "       gpu-host [options] --tcp PORT --guest-ram FILE [--guest-ram-base 0x40000000]\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -3458,25 +3560,54 @@ int main(int argc, char** argv) {
             "                   command that runs the display link's relay as the app's user\n");
     return 2;
   }
-  const char* path = argv[arg];
+#ifdef __linux__
   if (driver && !use_driver(driver)) return 1;
+  sockaddr_un addr{};
+#endif
   signal(SIGPIPE, SIG_IGN);
-  sockaddr_un addr = {};
-  addr.sun_family = AF_UNIX;
-  const size_t len = strlen(path);
-  if (len == 0 || len >= sizeof addr.sun_path) {
-    say("a socket name of %zu bytes", len);
+  const char* path = port ? port : argv[arg];
+  int listener;
+  sockaddr_in inet{};
+  sockaddr* address;
+  socklen_t addr_len;
+  if (port) {
+    char* end = nullptr;
+    long number = strtol(port, &end, 10);
+    if (*end || number < 1 || number > 65535) return 2;
+    guest_ram = open(ram_path, O_RDWR | O_CLOEXEC);
+    if (guest_ram < 0) {
+      say("cannot open %s: %s", ram_path, strerror(errno));
+      return 1;
+    }
+    inet.sin_family = AF_INET;
+    inet.sin_addr.s_addr = htonl(INADDR_ANY);
+    inet.sin_port = htons(static_cast<uint16_t>(number));
+    address = reinterpret_cast<sockaddr*>(&inet);
+    addr_len = sizeof inet;
+    listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener >= 0 && fcntl(listener, F_SETFD, FD_CLOEXEC) < 0) return 1;
+  } else {
+#ifdef __linux__
+    addr.sun_family = AF_UNIX;
+    const size_t len = strlen(path);
+    if (len == 0 || len >= sizeof addr.sun_path) {
+      say("a socket name of %zu bytes", len);
+      return 2;
+    }
+    memcpy(addr.sun_path, path, len);
+    addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len);
+    if (path[0] == '@')
+      addr.sun_path[0] = 0;
+    else
+      unlink(path);
+    listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    address = reinterpret_cast<sockaddr*>(&addr);
+#else
+    say("this platform requires --tcp and --guest-ram");
     return 2;
+#endif
   }
-  memcpy(addr.sun_path, path, len);
-  socklen_t addr_len = static_cast<socklen_t>(offsetof(sockaddr_un, sun_path) + len);
-  if (path[0] == '@')
-    addr.sun_path[0] = 0;
-  else
-    unlink(path);
-  int listener = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
-  if (listener < 0 || bind(listener, reinterpret_cast<sockaddr*>(&addr), addr_len) != 0 ||
-      listen(listener, 64) != 0) {
+  if (listener < 0 || bind(listener, address, addr_len) != 0 || listen(listener, 64) != 0) {
     say("cannot listen on %s: %s", path, strerror(errno));
     return 1;
   }
@@ -3490,23 +3621,38 @@ int main(int argc, char** argv) {
   threads::install();
   static Host host;
   static DisplayOut display(say);
-  if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
-  if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
-  started.store(true);
+  if (!tcp()) {
+    if (relay && !display.start(mode_width, mode_height, relay)) relay = nullptr;
+    if (!host.start(relay ? &display : nullptr, surface_ram_mib << 20)) return 1;
+    started.store(true);
+  }
   std::thread([dump_set] {
     for (int sig;;)
       if (sigwait(&dump_set, &sig) == 0) {
         if (sig == SIGUSR2) threads::dump_all();
-        else host.dump();
+        else if (started.load()) host.dump();
       }
   }).detach();
   say("listening on %s", path);
   for (;;) {
+#ifdef __linux__
     int fd = accept4(listener, nullptr, nullptr, SOCK_CLOEXEC);
+#else
+    int fd = accept(listener, nullptr, nullptr);
+    if (fd >= 0 && fcntl(fd, F_SETFD, FD_CLOEXEC) < 0) {
+      close(fd);
+      continue;
+    }
+#endif
     if (fd < 0) {
       if (errno == EINTR) continue;
       say("accept: %s", strerror(errno));
       return 1;
+    }
+    int one = 1;
+    if (tcp() && setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one)) {
+      close(fd);
+      continue;
     }
     std::thread([fd] { host.serve(fd); }).detach();
   }

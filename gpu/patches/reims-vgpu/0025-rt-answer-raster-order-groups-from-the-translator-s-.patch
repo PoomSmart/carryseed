@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Mon, 14 Dec 2026 09:31:27 -0800
+Subject: [PATCH] rt: answer raster order groups from the translator's
+ interlock
+
+The guest's areRasterOrderGroupsSupported now follows whether the
+translator enabled fragment shader pixel interlock on this device, so a
+driver without it (Mesa KosmicKrisp on Apple GPUs) reports none and Core
+Animation takes its other path instead of building pipelines the
+translator refuses.
+
+Upstream-Status: Pending
+Signed-off-by: Everett <everettjf@live.com>
+---
+ crates/reims-vgpu-vulkan/src/rt_platform/device.rs | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index e8527d4255754c04a9851f7b389232973e5dafde..82f42fb47e4c89a2278fc13b83c188f677a76bbe 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -1953,7 +1953,9 @@ fn facts(
+         function_pointers: device.supports_function_pointers(),
+         max_threadgroup_memory_length: device.max_threadgroup_memory_length(),
+         programmable_sample_positions: device.programmable_sample_positions_supported(),
+-        raster_order_groups: floor.features.interlock.fragment_shader_pixel_interlock == vk::TRUE,
++        // Match the profile used by fragment::rog::mode. Ordered attachment reads
++        // alone cannot order a fragment's writes to a separate storage texture.
++        raster_order_groups: device.translator().profile().fragment().pixel_interlock,
+     }
+ }
+ 

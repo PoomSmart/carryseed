@@ -1,0 +1,232 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Mon, 14 Dec 2026 09:31:27 -0800
+Subject: [PATCH] c: a graphics region over memory the caller maps
+
+RvgGraphicsDeviceConfig gains region_base and region_length, at its end
+under struct_size versioning. When set, the device builds its region over
+that mapping (Region::over) instead of allocating one: a host whose client
+lives in another kernel, such as a virtual machine sharing its RAM with the
+host, can then place the region where both sides see it.
+
+Upstream-Status: Pending
+Signed-off-by: Everett <everettjf@live.com>
+---
+ crates/reims-vgpu-c/include/reims_vgpu.h  |  8 ++++-
+ crates/reims-vgpu-c/src/ffi/tests.rs      |  2 ++
+ crates/reims-vgpu-c/src/graphics.rs       | 29 ++++++++++++++--
+ crates/reims-vgpu-c/src/graphics/tests.rs | 41 +++++++++++++++++++++++
+ crates/reims-vgpu-c/src/memory.rs         |  4 +--
+ crates/reims-vgpu/src/graphics.rs         | 26 ++++++++++++--
+ 6 files changed, 102 insertions(+), 8 deletions(-)
+
+diff --git a/crates/reims-vgpu-c/include/reims_vgpu.h b/crates/reims-vgpu-c/include/reims_vgpu.h
+index 49d10aebf6ae6a4f515e543df62e931aa7bab466..51a83c0a225401b62ba6bb4aaf9cf6714fd8b858 100644
+--- a/crates/reims-vgpu-c/include/reims_vgpu.h
++++ b/crates/reims-vgpu-c/include/reims_vgpu.h
+@@ -740,6 +740,12 @@ typedef struct {
+   // (RVG_ERR_INVALID_ARGUMENT): a mask without bit 0 (display 0 is always plugged in), with a bit
+   // at or past `display_count`, on a device of one display, or for an arm64 guest.
+   uint32_t connected_displays;
++  // Optional BAR 2 backing. NULL and zero select library allocation. Otherwise supply
++  // exactly 1 GiB of page-aligned, initially zeroed read/write memory, without connected
++  // displays. The caller owns it and must keep it mapped until process exit, with access
++  // restricted to this device and its guest via the graphics protocol.
++  void *region_base;
++  uint64_t region_length;
+ } RvgGraphicsDeviceConfig;
+ 
+ #ifdef __cplusplus
+@@ -904,7 +910,7 @@ void rvg_write_counts(void);
+ 
+ // The device's region: its first byte, page-aligned, and, through `size` where it is not NULL,
+ // its size, a power of two. The host maps it into the guest as BAR 2, once; it is memory of the
+-// host's process (on Linux a shared mapping of a memfd of the library's, on macOS private
++// host's process (by default, a shared memfd mapping on Linux and private
+ // anonymous memory), zeroed, mapped while the device lives (rvg_graphics_device_release). Calls
+ // back: never.
+ //
+diff --git a/crates/reims-vgpu-c/src/ffi/tests.rs b/crates/reims-vgpu-c/src/ffi/tests.rs
+index 4b65ec9eb39610764f24d9fe558605c004f4b10b..1d1336aac55eca46f3e79e3ac1af77c289fc481e 100644
+--- a/crates/reims-vgpu-c/src/ffi/tests.rs
++++ b/crates/reims-vgpu-c/src/ffi/tests.rs
+@@ -131,6 +131,8 @@ fn a_panic_in_a_callback_of_the_first_export_ends_in_the_hook() {
+             headless_mode_height: 0,
+             headless_modes: std::ptr::null(),
+             connected_displays: 0,
++            region_base: std::ptr::null_mut(),
++            region_length: 0,
+         };
+         // SAFETY: a live config; a NULL out-pointer, which the create refuses.
+         let _ =
+diff --git a/crates/reims-vgpu-c/src/graphics.rs b/crates/reims-vgpu-c/src/graphics.rs
+index cfb172d95221b6f8500b6a9088d5f3c03afab292..aa8ca48427b0d1e4e7917f58f9e686b54cd6dcd7 100644
+--- a/crates/reims-vgpu-c/src/graphics.rs
++++ b/crates/reims-vgpu-c/src/graphics.rs
+@@ -475,6 +475,11 @@ pub struct RvgGraphicsDeviceConfig {
+     /// (RVG_ERR_INVALID_ARGUMENT): a mask without bit 0 (display 0 is always plugged in), with a bit
+     /// at or past `display_count`, on a device of one display, or for an arm64 guest.
+     pub connected_displays: u32,
++    /// Optional caller-owned BAR 2. The mapping must be page-aligned, zeroed,
++    /// readable and writable until process exit, and dedicated to this device.
++    pub region_base: *mut c_void,
++    /// Exactly REGION_SIZE when region_base is set, zero otherwise.
++    pub region_length: u64,
+ }
+ 
+ // SAFETY: repr(C), a u32 first; pointers and u32s.
+@@ -713,7 +718,27 @@ unsafe fn create(
+         headless_modes,
+         connected_displays: (c.connected_displays != 0).then_some(c.connected_displays),
+     };
+-    match GraphicsDevice::with_platform(<Plat as reims_vgpu::ApiPlatform>::process(), config) {
++    let region = if c.region_base.is_null() && c.region_length == 0 {
++        None
++    } else {
++        if c.region_base.is_null()
++            || c.region_length != reims_vgpu_graphics::REGION_SIZE
++            || c.connected_displays != 0
++            || !(c.region_base.addr() as u64).is_multiple_of(crate::memory::host_page_size().get())
++        {
++            return RVG_ERR_INVALID_ARGUMENT;
++        }
++        // SAFETY: the caller provides zeroed, writable, process-lifetime storage.
++        unsafe {
++            reims_vgpu_graphics::region::Region::over(
++                c.region_base.cast(),
++                c.region_length as usize,
++                Box::new(()),
++            )
++        }
++    };
++    let platform = <Plat as reims_vgpu::ApiPlatform>::process();
++    match GraphicsDevice::with_platform_region(platform, config, region) {
+         Ok(d) => {
+             let h = handle::new(RvgGraphicsDevice {
+                 window_tables,
+@@ -940,7 +965,7 @@ pub extern "C" fn rvg_write_counts() {
+ 
+ /// The device's region: its first byte, page-aligned, and, through `size` where it is not NULL,
+ /// its size, a power of two. The host maps it into the guest as BAR 2, once; it is memory of the
+-/// host's process (on Linux a shared mapping of a memfd of the library's, on macOS private
++/// host's process (by default, a shared memfd mapping on Linux and private
+ /// anonymous memory), zeroed, mapped while the device lives (rvg_graphics_device_release). Calls
+ /// back: never.
+ ///
+diff --git a/crates/reims-vgpu-c/src/graphics/tests.rs b/crates/reims-vgpu-c/src/graphics/tests.rs
+index fed51a4fe0cd5c275b693f8d4be735d07d71f521..6201ff2c383436c956d24d37ee77c514203d885a 100644
+--- a/crates/reims-vgpu-c/src/graphics/tests.rs
++++ b/crates/reims-vgpu-c/src/graphics/tests.rs
+@@ -48,6 +48,47 @@ fn config(callbacks: &RvgGraphicsCallbacks) -> RvgGraphicsDeviceConfig {
+         headless_mode_height: 0,
+         headless_modes: std::ptr::null(),
+         connected_displays: 0,
++        region_base: std::ptr::null_mut(),
++        region_length: 0,
++    }
++}
++
++#[cfg(unix)]
++#[test]
++fn external_region_respects_config_size_and_uses_the_supplied_mapping() {
++    let cb = RvgGraphicsCallbacks {
++        destroy: None,
++        ..callbacks()
++    };
++    let mut c = config(&cb);
++    let mut device = std::ptr::null_mut();
++    c.region_length = reims_vgpu_graphics::REGION_SIZE;
++    // SAFETY: live config and out pointer. The anonymous mapping is initially zero
++    // and remains mapped until this test process exits.
++    unsafe {
++        assert_eq!(
++            rvg_graphics_device_create(&c, &mut device),
++            RVG_ERR_INVALID_ARGUMENT
++        );
++        c.struct_size = std::mem::offset_of!(RvgGraphicsDeviceConfig, region_base) as u32;
++        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
++        rvg_graphics_device_release(device);
++        c.struct_size = size_of::<RvgGraphicsDeviceConfig>() as u32;
++        c.region_base = libc::mmap(
++            std::ptr::null_mut(),
++            c.region_length as usize,
++            libc::PROT_READ | libc::PROT_WRITE,
++            libc::MAP_PRIVATE | libc::MAP_ANON,
++            -1,
++            0,
++        );
++        assert_ne!(c.region_base, libc::MAP_FAILED);
++        assert_eq!(rvg_graphics_device_create(&c, &mut device), RVG_OK);
++        assert_eq!(
++            rvg_graphics_device_region(device, std::ptr::null_mut()),
++            c.region_base
++        );
++        rvg_graphics_device_release(device);
+     }
+ }
+ 
+diff --git a/crates/reims-vgpu-c/src/memory.rs b/crates/reims-vgpu-c/src/memory.rs
+index dd541ff1b3ed722697a2cacc3e16eaa30d1e43d5..57786ea4698fcbe58063a6e5be7d2634b42e5c3b 100644
+--- a/crates/reims-vgpu-c/src/memory.rs
++++ b/crates/reims-vgpu-c/src/memory.rs
+@@ -266,14 +266,14 @@ impl RvgMemoryRangeFile {
+ 
+ /// The host's page size on Windows (`windows::host_page_size`): 4 KiB on x86-64.
+ #[cfg(windows)]
+-fn host_page_size() -> NonZeroU64 {
++pub(crate) fn host_page_size() -> NonZeroU64 {
+     windows::host_page_size()
+ }
+ 
+ /// The host's page size (`sysconf(_SC_PAGESIZE)`, which does not fail): 16 KiB on arm64 macOS,
+ /// 4 KiB on x86-64.
+ #[cfg(not(windows))]
+-fn host_page_size() -> NonZeroU64 {
++pub(crate) fn host_page_size() -> NonZeroU64 {
+     // SAFETY: a query of a constant; it reads and writes no memory of the caller's.
+     let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+     u64::try_from(page)
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 2579337dac3af427f1c5a9b40603b40e7a4a206b..eb88e4669adaa8061d285120223ca591ba1d81a1 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -791,6 +791,15 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+     /// refuses the region's memory, a pipe or a thread, or has no GPU device the platform can use
+     /// (none, or one its driver refused).
+     pub fn with_platform(platform: Arc<P>, config: GraphicsConfig) -> Result<Self, Error> {
++        Self::with_platform_region(platform, config, None)
++    }
++
++    /// Like [`Self::with_platform`], optionally consuming a preallocated BAR 2 without a tail.
++    pub fn with_platform_region(
++        platform: Arc<P>,
++        config: GraphicsConfig,
++        region: Option<Region>,
++    ) -> Result<Self, Error> {
+         entry::run(|_| {
+             let count = display_count(&config)?;
+             let pool_host = pool_host(&config)?;
+@@ -802,9 +811,20 @@ impl<P: ApiPlatform> GraphicsDevice<P> {
+                 Some(_) => usize::try_from(RGFX_SCANOUTS_SPAN).map_err(|_| Error::HostResources)?,
+                 None => 0,
+             };
+-            let region = (platform.graphics_region(size, tail))
+-                .or_else(|| Region::with_tail(size, tail))
+-                .ok_or(Error::HostResources)?;
++            let region = match region {
++                Some(r)
++                    if r.size() == reims_vgpu_graphics::REGION_SIZE
++                        && tail == 0
++                        && r.tail().is_none() =>
++                {
++                    r
++                }
++                Some(_) => return Err(Error::InvalidArgument),
++                None => platform
++                    .graphics_region(size, tail)
++                    .or_else(|| Region::with_tail(size, tail))
++                    .ok_or(Error::HostResources)?,
++            };
+             let region = Arc::new(region);
+             // The device the decoder drives, and its caps blob, which the guest bundle reads
+             // before it makes any queue. A host with no GPU device cannot run the lane.

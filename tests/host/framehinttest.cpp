@@ -7,6 +7,7 @@
 #include <string>
 #include <vector>
 
+#define IDROID_FRAME_HINT_TEST
 #include "../../gpu/host/frame_hint.hpp"
 
 static int failures;

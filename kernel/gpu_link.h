@@ -5,14 +5,44 @@
 // and does the accelerator kext's part for it (the control ring, the region's blocks, the
 // queues' wakes). Plain C++ with no header of ikernel's, so the host builds it too.
 //
-// A SOCK_SEQPACKET unix socket, one request and one reply a packet, little-endian. A guest
+// Little-endian, one packet each way on Unix SOCK_SEQPACKET, or a fixed header followed
+// by struct_in_size / struct_out_size bytes on TCP (no file descriptors). A guest
 // process holds as many connections as it has calls in flight: its first opens its client
 // (kOpen), the others join it (kAttach). The client lives until one of its connections ends,
 // which is the process's close of it, or its death.
 #pragma once
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
+#include <sys/socket.h>
 
 namespace idroid::gpulink {
+
+inline constexpr uint64_t kRegionBytes = 1ull << 30;
+
+inline bool read_exact(int fd, void* dst, size_t size) {
+  auto* p = static_cast<uint8_t*>(dst);
+  while (size) {
+    ssize_t n = recv(fd, p, size, 0);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    p += n;
+    size -= n;
+  }
+  return true;
+}
+
+inline bool write_all(int fd, const void* src, size_t size) {
+  auto* p = static_cast<const uint8_t*>(src);
+  while (size) {
+    ssize_t n = send(fd, p, size, MSG_NOSIGNAL);
+    if (n < 0 && errno == EINTR) continue;
+    if (n <= 0) return false;
+    p += n;
+    size -= n;
+  }
+  return true;
+}
 
 inline constexpr uint32_t kMagic = 0x4b4c4749;  // "IGLK"
 inline constexpr uint32_t kScalars = 16;
@@ -21,7 +51,7 @@ inline constexpr uint32_t kStructMax = 64 * 1024;
 enum Op : uint32_t {
   // The device, before any client: the reply's bytes are a device record (kernel/gpu.cpp).
   kHello = 1,
-  // A new client. The reply carries its number and key, and the region's file as SCM_RIGHTS.
+  // A new client. The reply carries its number and key, and on Unix the region fd.
   kOpen = 2,
   // This connection is `client`'s too, where `key` is its key.
   kAttach = 3,
@@ -95,7 +125,10 @@ struct Request {
   uint32_t struct_in_size;  // the bytes after this
   uint64_t struct_out_max;
   uint64_t in[kScalars];
+  uint64_t region_phys;  // TCP kHello only, omitted on Unix
 };
+
+inline constexpr size_t kUnixHeader = offsetof(Request, region_phys);
 
 struct Reply {
   int32_t result;  // an IOReturn

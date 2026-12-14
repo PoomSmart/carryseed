@@ -4,11 +4,17 @@
 
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/memfd.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
+#include <sys/syscall.h>
 #include <sys/un.h>
 #include <unistd.h>
 
@@ -19,6 +25,7 @@
 #include <mutex>
 #include <new>
 
+#include "fileport.h"
 #include "gpu_link.h"
 #include "iosurface.h"
 #include "log.h"
@@ -185,11 +192,51 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
 //
 // With a host, this process's client lives there (kernel/gpu_link.h): its calls go as they
 // are, each on a connection of its own while it is in flight, and what is done here is the
-// client's window, the range of this process where the blocks it is given lie, each mapped
-// out of the region's file at its region offset.
+// client's window. Unix maps individual grants. TCP maps the entire shared huge page.
 
 // The host's socket, "" for none. Set before the first fork.
 std::string g_host;
+sockaddr_in g_tcp{};
+bool tcp() { return g_tcp.sin_family == AF_INET; }
+// All clients inherit this file, including across client close and guest exec.
+int g_huge_fd = -1;
+
+bool resolve_tcp() {
+  const size_t colon = g_host.rfind(':');
+  if (colon <= 4 || colon + 1 == g_host.size()) return false;
+  const std::string port = g_host.substr(colon + 1);
+  if (port.size() > 5 || port.find_first_not_of("0123456789") != std::string::npos) return false;
+  const long number = strtol(port.c_str(), nullptr, 10);
+  if (number < 1 || number > 65535) return false;
+  addrinfo hints{}, *res = nullptr;
+  hints.ai_family = AF_INET;
+  hints.ai_socktype = SOCK_STREAM;
+  if (getaddrinfo(g_host.substr(4, colon - 4).c_str(), port.c_str(), &hints, &res)) return false;
+  memcpy(&g_tcp, res->ai_addr, sizeof g_tcp);
+  freeaddrinfo(res);
+  return true;
+}
+
+uint64_t region_phys(int fd) {
+  constexpr auto size = gpulink::kRegionBytes;
+  if (ftruncate(fd, size)) return 0;
+  void* at = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+  if (at == MAP_FAILED) return 0;
+  *static_cast<volatile uint8_t*>(at) = 0;  // fault in the single huge page
+  const long page = sysconf(_SC_PAGESIZE);
+  int map = ::open("/proc/self/pagemap", O_RDONLY | O_CLOEXEC);
+  uint64_t entry = 0;
+  if (map >= 0) {
+    if (page <= 0 || pread(map, &entry, sizeof entry,
+                           (reinterpret_cast<uintptr_t>(at) / page) * sizeof entry) != sizeof entry)
+      entry = 0;
+    ::close(map);
+  }
+  munmap(at, size);  // the memfd retains the page
+  if (!(entry & (1ull << 63))) return 0;
+  const uint64_t phys = (entry & ((1ull << 55) - 1)) * page;
+  return phys % size == 0 ? phys : 0;
+}
 
 // Connections of no client's, for the calls any thread makes (a surface's lock): one a call in
 // flight, kept for the next. A fork's child has none of its parent's.
@@ -211,6 +258,17 @@ std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the
 int g_opens = 0;  // the 'RGFX' connections this process holds
 
 int dial() {
+  if (tcp()) {
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    int one = 1;
+    if (fd < 0) return -1;
+    if (setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one) ||
+        connect(fd, reinterpret_cast<sockaddr*>(&g_tcp), sizeof g_tcp)) {
+      ::close(fd);
+      return -1;
+    }
+    return fd;
+  }
   int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
   if (fd < 0) return -1;
   sockaddr_un addr{};
@@ -230,7 +288,18 @@ int dial() {
 // carries in *passed.
 bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink::Reply& rp,
               std::vector<uint8_t>& bytes, int* passed = nullptr) {
-  iovec out[2] = {{const_cast<gpulink::Request*>(&rq), sizeof rq},
+  if (tcp()) {
+    if (passed) *passed = -1;
+    if (rq.struct_in_size > gpulink::kStructMax ||
+        !gpulink::write_all(fd, &rq, sizeof rq) ||
+        !gpulink::write_all(fd, struct_in, rq.struct_in_size) ||
+        !gpulink::read_exact(fd, &rp, sizeof rp) ||
+        rp.struct_out_size > gpulink::kStructMax || rp.scalars_out > gpulink::kScalars)
+      return false;
+    bytes.resize(rp.struct_out_size);
+    return gpulink::read_exact(fd, bytes.data(), bytes.size());
+  }
+  iovec out[2] = {{const_cast<gpulink::Request*>(&rq), gpulink::kUnixHeader},
                   {const_cast<void*>(struct_in), rq.struct_in_size}};
   msghdr msg{};
   msg.msg_iov = out;
@@ -238,7 +307,7 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
   ssize_t n;
   do n = sendmsg(fd, &msg, MSG_NOSIGNAL);
   while (n < 0 && errno == EINTR);
-  if (n != static_cast<ssize_t>(sizeof rq + rq.struct_in_size)) return false;
+  if (n != static_cast<ssize_t>(gpulink::kUnixHeader + rq.struct_in_size)) return false;
   const bool small_reply = rq.op != gpulink::kHello && rq.struct_out_max <= 256;
   alignas(gpulink::Reply) uint8_t small_buf[sizeof rp + 256];
   std::vector<uint8_t> large_buf;
@@ -298,7 +367,7 @@ int take_connection(uint32_t* generation) {
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
   int region = -1;
-  if (!exchange(fd, rq, nullptr, rp, bytes, &region) || rp.result != 0 || (!g_client && region < 0)) {
+  if (!exchange(fd, rq, nullptr, rp, bytes, &region) || rp.result != 0 || (!g_client && !tcp() && region < 0)) {
     if (region >= 0) ::close(region);
     ::close(fd);
     return -1;
@@ -394,7 +463,7 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
     more.push_back(length);
     return host_method(selector, more, struct_in, struct_out_max, out, struct_out, op);
   }
-  if (selector == kRgfxSelFree && in.size() == 1) {
+  if (!tcp() && selector == kRgfxSelFree && in.size() == 1) {
     // The block leaves the process before the host learns of its release.
     std::lock_guard<std::mutex> hold(g_lock);
     auto it = g_blocks.find(in[0]);
@@ -432,15 +501,27 @@ int32_t host_method(uint32_t selector, const std::vector<uint64_t>& in, const st
   std::lock_guard<std::mutex> hold(g_lock);
   if (generation != g_generation) return kIOReturnNotOpen;
   if (selector == kRgfxSelOpenContext) {
-    // The window: the region's size of this process's addresses, nothing of it mapped yet.
-    if (!g_window) g_window = vm::allocate(g_record.region_size);
+    // A hugetlb page cannot be split into individual grants.
+    if (!g_window && tcp()) {
+      const auto size = gpulink::kRegionBytes;
+      g_window = vm::allocate(size, vm::kAllocHint, size);
+      if (g_window && mmap(reinterpret_cast<void*>(g_window), size, PROT_READ | PROT_WRITE,
+                           MAP_SHARED | MAP_FIXED, g_huge_fd, 0) == MAP_FAILED) {
+        logf("ikernel: no mapping of the GPU region at %#llx (fd %d, errno %d)",
+             (unsigned long long)g_window, g_huge_fd, errno);
+        vm::release(g_window, size);
+        g_window = 0;
+      }
+    } else if (!g_window) {
+      g_window = vm::allocate(g_record.region_size);
+    }
     if (!g_window) return kIOReturnNoMemory;
     if (out.size() > 4) {
       out[3] = g_window;
       out[4] = g_record.region_size;
     }
   }
-  if (rp.map_size != 0) {
+  if (!tcp() && rp.map_size != 0) {
     if (!g_window || rp.map_offset > g_record.region_size ||
         rp.map_size > g_record.region_size - rp.map_offset ||
         mmap(reinterpret_cast<void*>(g_window + rp.map_offset), rp.map_size, PROT_READ | PROT_WRITE,
@@ -473,7 +554,9 @@ bool use_record(const char* host_path) {
 
 bool use_host(const char* socket_path) {
   g_host = socket_path;
-  if (g_host.empty() || g_host.size() >= sizeof(sockaddr_un{}.sun_path)) {
+  const bool valid = g_host.starts_with("tcp:") ? resolve_tcp() :
+                     !g_host.empty() && g_host.size() < sizeof(sockaddr_un{}.sun_path);
+  if (!valid) {
     logf("ikernel: --gpu %s: not a socket's name", socket_path);
     g_host.clear();
     return false;
@@ -487,11 +570,29 @@ bool use_host(const char* socket_path) {
   gpulink::Request rq{};
   rq.magic = gpulink::kMagic;
   rq.op = gpulink::kHello;
+  if (tcp()) {
+    g_huge_fd = static_cast<int>(syscall(SYS_memfd_create, "idroid-gpu-region",
+                                         MFD_CLOEXEC | MFD_HUGETLB | MFD_HUGE_1GB));
+    if (g_huge_fd >= 0) {
+      // Guest descriptors are host descriptors: keep ours in the private range above them.
+      const int high = fcntl(g_huge_fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+      ::close(g_huge_fd);
+      g_huge_fd = high;
+    }
+    if (g_huge_fd >= 0) rq.region_phys = region_phys(g_huge_fd);
+    if (!rq.region_phys)
+      logf("ikernel: cannot obtain 1 GiB GPU huge page address (check hugetlb and pagemap access)");
+  }
   gpulink::Reply rp{};
   std::vector<uint8_t> bytes;
-  const bool ok = exchange(fd, rq, nullptr, rp, bytes) && rp.result == 0 && adopt(socket_path, bytes);
+  const bool ok = (!tcp() || rq.region_phys) && exchange(fd, rq, nullptr, rp, bytes) &&
+                  rp.result == 0 && adopt(socket_path, bytes) &&
+                  (!tcp() || g_record.region_size == gpulink::kRegionBytes);
   ::close(fd);
   if (!ok) {
+    if (g_huge_fd >= 0) ::close(g_huge_fd);
+    g_huge_fd = -1;
+    g_present = false;
     logf("ikernel: --gpu %s: the host gave no device", socket_path);
     g_host.clear();
   }

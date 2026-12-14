@@ -33,7 +33,7 @@ it; its accuracy ledger measures it).
 | | How | Real GPU | Effort | Verdict |
 | --- | --- | --- | --- | --- |
 | A | Inside the VM: reims-vgpu + metal2vulkan for `aarch64-unknown-linux-gnu`, on **lavapipe**; `gpu-host` built for Linux with no display output | no (CPU) | small: days | **first step** |
-| B | `gpu-host` on the Mac (reims-vgpu on Mesa's KosmicKrisp or MoltenVK), ikernel reaching it over vsock | yes | large | blocked: Virtualization.framework gives the app no memory it shares with the guest, and the link needs it |
+| B | `gpu-host` on the Mac (reims-vgpu on Mesa's KosmicKrisp or MoltenVK), ikernel reaching it over vsock | yes | large | needs a VMM whose guest RAM the Mac can map (Virtualization.framework's cannot): the spike below works on QEMU+HVF |
 | C | Change the VMM: Hypervisor.framework with virtio-gpu (Venus, Vulkan to the Mac's Metal), as libkrun/krunkit do; then A's stack on the VM's real Vulkan | yes | very large (a new VMM under the app) | later |
 
 Virtualization.framework's graphics device for Linux guests is a 2D scanout; it has no 3D or
@@ -63,6 +63,57 @@ lavapipe means LLVM compiles at boot.
 (`scripts/test-gpu.sh /usr/local/bin/metaltri`). **Second:** the Camera's preview shows the movie
 from Settings > Device > Camera, with `--gpu-only cameracaptured`. Measure the frame rate before
 deciding which apps get the device by default.
+
+## The spike: gpu-host on the Mac, the region in guest RAM (branch `spike/mac-gpu`)
+
+B's blocker is shared memory, and a VMM of our own removes it: the guest's RAM is memory the
+VMM maps, so the Mac can map it too. The spike checks that end to end with QEMU+HVF standing in
+for that VMM (`spikes/mac-gpu/`), before writing one.
+
+**How.** `qemu.sh` backs all guest RAM with a file (`memory-backend-file,share=on`; Homebrew's
+QEMU has no ivshmem on macOS) and reserves one 1 GiB huge page (`hugepagesz=1G hugepages=1`).
+With `--gpu tcp:HOST:PORT`, ikernel makes the GPU region itself out of that page
+(`memfd_create(MFD_HUGETLB | MFD_HUGE_1GB)`), reads its physical address from
+`/proc/self/pagemap` and sends it in `kHello`; every client maps the whole page at its window
+(a huge page cannot be split into grants). `gpu-host --tcp PORT --guest-ram FILE
+--guest-ram-base 0x40000000` maps the file at that address and creates the device over it
+(reims-vgpu's new `region_base`/`region_length`), so nothing crosses as a descriptor. Calls go
+as before, framed over TCP. Surface RAM is off (`kSurfaceRam` unsupported: surfaces are copied).
+The host is native: reims-vgpu built by its own `cargo xtask dist`, Vulkan on Mesa 26.3
+**KosmicKrisp** (Homebrew `mesa`, `vulkan-loader`), on the Apple GPU. MoltenVK misses
+metal2vulkan's floor.
+
+**Measured (Apple M6):**
+
+| Check | Result |
+| --- | --- |
+| Shared RAM, both ways (`/dev/mem` window; 100 000 handshakes; 4 MiB checksum) | coherent |
+| Atomics: 5 M `fetch_add` from each side on one word of the huge page | 10 000 000, exact |
+| `metaltri` over the link | `RgfxMetalDevice "Apple M6"`, 0 wrong pixels, compute right |
+| Camera, `--gpu-only cameracaptured`, frames from a movie (`camsrc.py`) | live preview; ~300 command buffers/s, the host near 0% CPU |
+| Every process on the GPU (Android's `--guest-env` set: `CA_DISABLE_PRECOMPILED_PIPELINES=1`, …) | Lock Screen, Home Screen, widgets and wallpaper drawn on the Mac's GPU; paging works |
+
+**What it took beyond the link.** KosmicKrisp has no fragment shader interlock and no
+`VK_EXT_rasterization_order_attachment_access`, so the device now answers raster order groups
+from what the translator enabled (patch `reims-vgpu/0025`); with precompiled pipelines off, as on
+Android, backboardd stops asking for `inplace_copy_lph`. Format 546 (`RGB10_420_2P_PACKED`) maps
+to the refused-pass YCbCr form (`metal2vulkan/0043`). ikernel's own descriptors must sit in the
+private range (`fileport::kPrivate`): a low one is a guest's to take.
+
+**Open:**
+
+- **Stalls.** The UI answers in bursts (one 2 s drag drew 46 frames, others none for seconds),
+  with `kernel lock … held > 5 s` in kevent. The same messages come in a boot without `--gpu` in
+  this QEMU setup, so it is the VM configuration, not the link; the Mac's GPU is nearly idle
+  (~65 ms of GPU time a second). Compare with the built-in VM before blaming either.
+- **Showing frames.** The panel reads the screen as today; `kPresent` to a Mac window
+  (CAMetalLayer) does not exist yet.
+- Camera: the first launch can outlast the launch watchdog while `cameracaptured` builds its
+  pipelines; a few of its compute kernels are still refused (`StyleEngine::Apply`, …).
+- One huge page for all clients: no per-process isolation of the region; the TCP port has no
+  authentication. Both are spike shortcuts.
+- **The VMM.** QEMU is only the stand-in. For the product: evaluate libkrun (Apache-2.0,
+  Hypervisor.framework) for owning the guest's memory, else a small VMM of our own.
 
 ## Sources
 
