@@ -1050,4 +1050,54 @@ void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock,
 
 bool surface_gone(uint32_t id) { return any_call(gpulink::kSurfaceGone, {id}) == 0; }
 
+// ---- VideoToolbox's paravirtual messages (kernel/vt.cpp) ---------------------------------------
+
+bool vt_offered() {
+  static std::atomic<int> state{-1};
+  int known = state.load();
+  if (known >= 0) return known != 0;
+  uint64_t taken = 0;
+  if (g_present) {
+    const int fd = dial();
+    if (fd >= 0) {
+      if (plain_call(fd, gpulink::kVtState, {}, &taken) != 0) taken = 0;
+      ::close(fd);
+    }
+  }
+  state.store(taken ? 1 : 0);
+  return taken != 0;
+}
+
+int32_t vt_send(const gpulink::VtSend& m, int32_t* status, uint64_t* serial) {
+  const int fd = dial();
+  if (fd < 0) return kIOReturnNotReady;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kVtSend;
+  rq.struct_in_size = sizeof m;
+  gpulink::Reply rp{};
+  std::vector<uint8_t> bytes;
+  const bool answered = exchange(fd, rq, &m, rp, bytes);
+  ::close(fd);
+  if (!answered) return kIOReturnNotReady;
+  *status = static_cast<int32_t>(rp.out[0]);
+  *serial = rp.out[1];
+  return rp.result;
+}
+
+int vt_listen() {
+  const int fd = dial();
+  if (fd < 0) return -1;
+  gpulink::Request rq{};
+  rq.magic = gpulink::kMagic;
+  rq.op = gpulink::kVtListen;
+  gpulink::Reply rp{};
+  std::vector<uint8_t> bytes;
+  if (!exchange(fd, rq, nullptr, rp, bytes) || rp.result != 0) {
+    ::close(fd);
+    return -1;
+  }
+  return fd;
+}
+
 }  // namespace idroid::gpu

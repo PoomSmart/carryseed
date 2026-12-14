@@ -112,6 +112,43 @@ enum Op : uint32_t {
   // The surface in[0] is gone from every process: returns once no block names its pages, so
   // they may be another surface's. kIOReturnTimeout where one still does. Of no client.
   kSurfaceGone = 14,
+
+  // VideoToolbox's paravirtual messages (reims-vgpu's VT_MESSAGES), which an iOS process's
+  // VideoToolbox sends through AppleVideoToolboxParavirtualizationDriver (kernel/vt.cpp) to the
+  // host's VideoToolbox. Of no client.
+  //
+  // out[0] is 1 where the device took VT_MESSAGES (the host has a paravirtual codec), else 0.
+  kVtState = 15,
+  // The message after the request, a VtSend: the host posts it (VT_MESSAGE), lending the
+  // surfaces it names, and answers out[0] its status (an OSStatus, sign-extended) and out[1]
+  // the serial of the last host message sent to the listeners before the status came.
+  kVtSend = 16,
+  // This connection then carries every host message (VT_MESSAGE, from the event or the VT
+  // ring) as a VtHostMessage and its bytes, to every listener alike: the listener routes them.
+  kVtListen = 17,
+};
+
+// A surface a VtSend lends: in place in the surface RAM, `length` bytes from `at`.
+struct VtSurface {
+  uint64_t lend, at, length;
+  uint32_t id, format, width, height, planes, reserved;
+  struct {
+    uint64_t offset;
+    uint32_t bytes_per_row, width, height, reserved;
+  } plane[2];
+};
+
+// A message of `length` bytes at `at` in the surface RAM, and the `count` surfaces it lends.
+struct VtSend {
+  uint64_t length, at;
+  uint32_t count, reserved;
+  VtSurface s[5];
+};
+
+inline constexpr uint32_t kVtHostMagic = 0x56544d48;  // "VTMH"
+struct VtHostMessage {
+  uint32_t magic, length;
+  uint64_t serial;
 };
 
 struct Request {

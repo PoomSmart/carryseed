@@ -31,6 +31,7 @@
 #include "gpu.h"
 #include "hostlink.h"
 #include "iosurface.h"
+#include "vt.h"
 #include "ipc.h"
 #include "log.h"
 #include "path.h"
@@ -542,6 +543,15 @@ void add_virtual_services() {
 
   // Metal looks up the guest driver bundle on an IOAcceleratorES service.
   if (!gpu::present()) return;
+  // iOS's VideoToolbox looks for this service, and where it opens it counts itself as a
+  // guest's: its encoders and decoders are then the GPU's host's (kernel/vt.cpp).
+  if (vt::offered()) {
+    Node v;
+    v.name = v.cls = vt::kServiceClass;
+    v.chain = {vt::kServiceClass, "IOService", "IORegistryEntry", "OSObject"};
+    v.props.dict = {{"IOClass", str(vt::kServiceClass)}, {"IOProviderClass", str("IOResources")}};
+    publish(std::move(v));
+  }
   Node n;
   n.name = n.cls = "RgfxAccelerator";
   n.chain = {"RgfxAccelerator", "IOGPU", gpu::kServiceClass, "IOGraphicsAccelerator2",
@@ -2942,6 +2952,11 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
       return true;
     case 2818: case 2867:  // io_connect_set_notification_port(_64)(type, port, reference)
       if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
+          g_nodes[g_conns[rq.kobj_data].node].cls == vt::kServiceClass) {
+        out.ret = vt::set_port(static_cast<uint32_t>(rq.kobj_data), rd.u32(), rq.nports ? rq.ports[0] : 0);
+        return true;
+      }
+      if (kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
           conforms(g_nodes[g_conns[rq.kobj_data].node], "IOHIDEventService")) {
         std::lock_guard<std::mutex> hold(g_hid_lock);
         hid_service(g_conns[rq.kobj_data].node)->notify_port = rq.nports ? rq.ports[0] : 0;
@@ -2950,6 +2965,9 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
     case 2828: case 2821: case 2816: case 2832: case 2890: case 2851:
       // set_properties, connect_set_properties,
       // service_close, wait_quiet(_with_options), acknowledge_notification
+      if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
+          g_nodes[g_conns[rq.kobj_data].node].cls == vt::kServiceClass)
+        vt::close(static_cast<uint32_t>(rq.kobj_data));
       if (rq.id == 2816 && kind == Kobj::kIoConnect && rq.kobj_data < g_conns.size() &&
           g_nodes[g_conns[rq.kobj_data].node].cls == "IOHIDResource") {
         Connection& cn = g_conns[rq.kobj_data];
@@ -2998,6 +3016,10 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
         if (int32_t r = gpu::open(type)) { out.ret = r; return true; }
       }
       if (g_nodes[node].cls == kACM && type != 0) { out.ret = kIOReturnUnsupported; return true; }
+      if (g_nodes[node].cls == vt::kServiceClass) {
+        if (type != 0) { out.ret = kIOReturnBadArgument; return true; }
+        if (int32_t r = vt::open(static_cast<uint32_t>(g_conns.size()))) { out.ret = r; return true; }
+      }
       g_conns.push_back({node, type});
       if (conforms(g_nodes[node], "IOHIDEventService") && type == kHidFastPathClientType) {
         const MotionSensor* m = motion_sensor_of(node);
@@ -3115,6 +3137,13 @@ bool serve(Kobj kind, const Request& rq, ReplySpec& out) {
              inband_out, out.ret, out.ret ? size_t(0) : obytes.size());
         if (out.ret) return true;
         inband_out = obytes.size();
+      } else if (cls == vt::kServiceClass) {
+        std::vector<uint64_t> o(scalar_out);
+        out.ret = async ? kIOReturnUnsupported
+                        : vt::method(static_cast<uint32_t>(rq.kobj_data), selector, scalars, inband, o);
+        if (out.ret) return true;
+        scalar_out = static_cast<uint32_t>(o.size());
+        for (size_t k = 0; k < o.size(); ++k) oscal[k] = o[k];
       } else if (cls == "IOHIDResource") {
         out.ret = async ? kIOReturnUnsupported : button_method(g_conns[rq.kobj_data], selector, scalars, inband);
         if (out.ret) return true;

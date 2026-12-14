@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include "gpu_link.h"
+
 namespace idroid::gpu {
 
 // The class of the accelerator's registry entry Metal matches.
@@ -111,6 +113,13 @@ uint64_t surface_ram_offset();
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);
+
+// VideoToolbox's paravirtual messages (kernel/vt.cpp, gpu_link.h's kVt ops): whether the host
+// took them (asked once a process); a message posted (its status, the serial of the host
+// messages sent before it); and a connection that then carries the host's messages.
+bool vt_offered();
+int32_t vt_send(const gpulink::VtSend& m, int32_t* status, uint64_t* serial);
+int vt_listen();
 // Surface `id` is gone from every process. False where the host still uses its pages, which
 // then are no other surface's.
 bool surface_gone(uint32_t id);

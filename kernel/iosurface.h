@@ -14,6 +14,8 @@
 #include <string>
 #include <vector>
 
+#include "gpu_link.h"
+
 namespace idroid::iosurface {
 
 struct Plane {
@@ -67,5 +69,14 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
 // Before this process reads the pixels of surface `id` without a lock of the client's (the
 // panel link's scan of the front buffer): they hold what the GPU drew.
 void cpu_reads(uint32_t id);
+
+// A block of `len` bytes in the surface RAM, a surface no client sees: mapped here at *addr, at
+// *ram_at in the surface RAM. ram_block_free lets it go.
+bool ram_block(uint64_t len, uint32_t* id, uint64_t* addr, uint64_t* ram_at);
+void ram_block_free(uint32_t id);
+// The surface `id` lent to VideoToolbox's host (kernel/vt.cpp): held, what the GPU drew in its
+// pages, and its record; unlend lets go of it.
+bool lend(uint32_t id, gpulink::VtSurface* out);
+void unlend(uint32_t id);
 
 }  // namespace idroid::iosurface

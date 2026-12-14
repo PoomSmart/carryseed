@@ -162,13 +162,32 @@ be split into grants, so every process first mapped both whole. ikernel now maps
 surface on its own, as over Unix. The VM's kernel is built without `CONFIG_STRICT_DEVMEM` for
 that; only root (ikernel) opens `/dev/mem`. ikernel logs which way it maps.
 
+**Videos through the Mac's encoder.** iOS's VideoToolbox, finding
+`AppleVideoToolboxParavirtualizationDriver`, sends its codecs' `vtpv` messages to the host as a
+macOS guest's does. ikernel answers the service (`kernel/vt.cpp`, after reims-vgpu's guest kext:
+selectors 0–4, the shared data queue and its notification port, routes by session UUID, lends and
+`rels`): a message's bytes sit in a block of the surface RAM, the surfaces it lends are in the
+surface RAM already, and gpu-host posts it as `VT_MESSAGE` and answers its `VT_STATUS`
+(gpu_link's `kVtSend`); the host's messages (`VT_MESSAGE` events and the VT ring) go to every
+process's listener (`kVtListen`), which routes them. gpu-host takes `VT_MESSAGES`/`VT_RING` on the
+Mac only, where the surfaces are in place. Every process but `cameracaptured` is told
+`kern.hv_vmm_present` 1 (told so, `cameracaptured` waits for a paravirtual scaler nobody offers
+and never captures). Checked: at boot the processes that list codecs get the host's (`encs`,
+`decs`), thumbnails and video play decode on the host, and a Camera recording encoded on the Mac
+(each frame lent, `Eemt` samples back, `rels` for each lend) played in Photos, twice.
+
 **Open:**
 
 - Camera: a few compute kernels are still refused (`StyleEngine::Apply`, …), as on lavapipe.
 - A movie under `~/Desktop`, `~/Documents` or `~/Downloads` needs the app's folder permission:
   macOS asks once, and until it is answered the read waits and the preview stays black.
-- Videos record and save but do not play, as in the VZ mode (`KNOWN-ISSUES.md`: no hardware
-  video encoder). reims-vgpu's paravirtual VideoToolbox over the Mac's encoder would be the way.
+- Recording is not reliable yet: `cameracaptured` does not always choose the Mac's encoder. In 2
+  of 5 recordings it did and the movie played; in the others it took iOS's software H.264 encoder
+  (`H264SW.videocodec`), which faults in `cameracaptured` or `videocodecd` (a null read) or
+  leaves a movie Photos cannot play, as in the VZ mode. A later recording in the same
+  `cameracaptured` did not open a session on the host at all. Why it chooses (and whether the
+  software encoder's fault is ikernel's) is the next thing to find.
+- The wallpaper shows white bands and lines in the GPU mode (as before this work).
 - gpu-host trusts the VM to name its own RAM (loopback TCP or the VM's own socket).
 - The GPU mode is 2 GiB more memory (the huge pages) and ~53 MB more app (`Resources/gpu`);
   libkrun (Apache-2.0), Mesa (MIT) and their libraries' licenses are listed in the bundle's

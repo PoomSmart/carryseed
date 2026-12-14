@@ -635,6 +635,15 @@ class Host {
       write_reg(RGFX_REG_DRIVER_FEATURES_HI, high);
       features_ = (static_cast<uint64_t>(read_reg(RGFX_REG_FEATURES_HI)) << 32) | read_reg(RGFX_REG_FEATURES_LO);
     }
+#ifdef __APPLE__
+    // VideoToolbox's paravirtual messages, where the surfaces are in place (the messages and the
+    // surfaces they lend lie in the surface RAM) and the host has a paravirtual codec: ikernel's
+    // AppleVideoToolboxParavirtualizationDriver carries them (kernel/vt.cpp) to the Mac's own
+    // VideoToolbox. The device adds VT_RING to an offer of VT_MESSAGES. (Only the Mac's codecs
+    // are tried: elsewhere the guest's own software codecs stay.)
+    if (ram_size_ && (features_ & RGFX_FEATURE_VT_MESSAGES))
+      high |= static_cast<uint32_t>((RGFX_FEATURE_VT_MESSAGES | (features_ & RGFX_FEATURE_VT_RING)) >> 32);
+#endif
     // The one feature from bit 3 this driver carries out (RgfxFeatures.hpp).
     write_reg(RGFX_REG_DRIVER_FEATURES_LO,
               static_cast<uint32_t>(features_ & RGFX_FEATURE_SHARED_EVENT_NAMES));
@@ -648,6 +657,9 @@ class Host {
     }
     taken_ = (static_cast<uint64_t>(read_reg(RGFX_REG_DRIVER_FEATURES_HI)) << 32) |
              read_reg(RGFX_REG_DRIVER_FEATURES_LO);
+    if (taken_ & RGFX_FEATURE_VT_RING) vt_consumed_ = load64(region_ + RGFX_VT_RING_OFFSET + kConsumer);
+    if (taken_ & RGFX_FEATURE_VT_MESSAGES)
+      say("VideoToolbox: paravirtual messages taken%s", taken_ & RGFX_FEATURE_VT_RING ? ", with the ring" : "");
     arm_control();
 #ifdef __linux__
     if (!tcp() && (region_fd_ = find_region_file()) < 0) {
@@ -682,6 +694,8 @@ class Host {
   void serve(int fd) {
     Client* client = nullptr;
     std::vector<uint8_t> packet(sizeof(gpulink::Request) + gpulink::kStructMax);
+    bool listening = false;  // a kVtListen connection: host messages go out on it
+
     std::vector<uint8_t> struct_out;
     for (;;) {
       gpulink::Request rq{};
@@ -780,6 +794,17 @@ class Host {
         case gpulink::kSurfaceGone:
           rp.result = surface_gone(fd, static_cast<uint32_t>(rq.in[0]));
           break;
+        case gpulink::kVtState:
+          rp.scalars_out = 1;
+          rp.out[0] = (taken_ & RGFX_FEATURE_VT_MESSAGES) ? 1 : 0;
+          break;
+        case gpulink::kVtSend:
+          rp.scalars_out = 2;
+          rp.result = vt_send(packet.data() + header, rq.struct_in_size, &rp.out[0], &rp.out[1]);
+          break;
+        case gpulink::kVtListen:
+          listening = true;  // once its reply is out, before any host message
+          break;
         case gpulink::kEventExport:
         case gpulink::kEventImport:
         case gpulink::kMethod:
@@ -798,9 +823,134 @@ class Host {
       }
       rp.struct_out_size = static_cast<uint32_t>(struct_out.size());
       if (!send_packet(fd, rp, struct_out, pass_fd)) break;
+      if (rq.op == gpulink::kVtListen) {
+        std::lock_guard<std::mutex> hold(vt_lock_);
+        vt_listeners_.push_back(fd);
+      }
     }
     if (client) detach(client);
+    if (listening) {
+      std::lock_guard<std::mutex> hold(vt_lock_);
+      vt_listeners_.erase(std::remove(vt_listeners_.begin(), vt_listeners_.end(), fd), vt_listeners_.end());
+    }
     close(fd);
+  }
+
+  // ---- VideoToolbox's paravirtual messages ---------------------------------------------------
+
+  // A VtSend of `size` bytes at `in` posted as a VT_MESSAGE: *status its VT_STATUS, *serial the
+  // last host message the listeners were sent before it came (its replies among them).
+  int32_t vt_send(const uint8_t* in, uint32_t size, uint64_t* status, uint64_t* serial) {
+    *status = static_cast<uint64_t>(static_cast<int64_t>(RGFX_VT_STATUS_MALFORMED));
+    gpulink::VtSend m;
+    if (!(taken_ & RGFX_FEATURE_VT_MESSAGES) || size != sizeof m) return kIOReturnUnsupported;
+    memcpy(&m, in, sizeof m);
+    if (m.count > RGFX_VT_MESSAGE_SURFACES || m.length < 48 || m.length > RGFX_VT_MESSAGE_MAX ||
+        m.at > ram_size_ || m.length > ram_size_ - m.at)
+      return kIOReturnBadArgument;
+    std::vector<uint8_t> bytes(sizeof(RgfxVtMessage) + sizeof(RgfxPageRun) +
+                               m.count * (sizeof(RgfxVtSurface) + sizeof(RgfxPageRun)));
+    RgfxVtMessage head = {};
+    head.header.type = RGFX_CMD_VT_MESSAGE;
+    head.length = m.length;
+    head.run_count = 1;
+    head.surface_count = m.count;
+    for (uint32_t i = 0; i < m.count; i++) head.surfaces[i] = m.s[i].lend;
+    static_assert(sizeof(RgfxVtMessage) == RGFX_VT_MESSAGE_RUNS_OFFSET, "the runs follow");
+    memcpy(bytes.data(), &head, sizeof head);
+    uint8_t* at = bytes.data() + sizeof head;
+    const RgfxPageRun run = {kSurfaceRamBase + m.at, m.length};
+    memcpy(at, &run, sizeof run);
+    at += sizeof run;
+    for (uint32_t i = 0; i < m.count; i++) {
+      const gpulink::VtSurface& v = m.s[i];
+      if (v.at > ram_size_ || v.length > ram_size_ - v.at) return kIOReturnBadArgument;
+      RgfxVtSurface r = {};
+      r.lend = v.lend;
+      r.length = v.length;
+      r.surface_id = v.id;
+      r.pixel_format = v.format;
+      r.width = v.width;
+      r.height = v.height;
+      r.plane_count = v.planes;
+      r.run_count = 1;
+      for (int p = 0; p < 2; p++) {
+        r.planes[p].offset = v.plane[p].offset;
+        r.planes[p].bytes_per_row = v.plane[p].bytes_per_row;
+        r.planes[p].width = v.plane[p].width;
+        r.planes[p].height = v.plane[p].height;
+      }
+      memcpy(at, &r, sizeof r);
+      at += sizeof r;
+      const RgfxPageRun pages = {kSurfaceRamBase + v.at, v.length};
+      memcpy(at, &pages, sizeof pages);
+      at += sizeof pages;
+    }
+    std::vector<uint8_t> reply;
+    const int32_t r = post(std::move(bytes), RGFX_EVT_VT_STATUS, &reply);
+    *serial = vt_serial_.load();
+    if (r != kIOReturnSuccess) return r;
+    if (reply.size() < sizeof(RgfxVtStatus)) return kIOReturnBadArgument;
+    RgfxVtStatus st;
+    memcpy(&st, reply.data(), sizeof st);
+    *status = static_cast<uint64_t>(static_cast<int64_t>(st.status));
+    return kIOReturnSuccess;
+  }
+
+  // A host message to every listener (the service thread's).
+  void vt_forward(const uint8_t* bytes, uint32_t length) {
+    if (length > RGFX_VT_HOST_MESSAGE_MAX) return;
+    gpulink::VtHostMessage h = {gpulink::kVtHostMagic, length, vt_serial_.load() + 1};
+    std::lock_guard<std::mutex> hold(vt_lock_);
+    for (int fd : vt_listeners_) {
+      iovec iov[2] = {{&h, sizeof h}, {const_cast<uint8_t*>(bytes), length}};
+      msghdr msg = {};
+      msg.msg_iov = iov;
+      msg.msg_iovlen = 2;
+      sendmsg(fd, &msg, MSG_NOSIGNAL);
+    }
+    vt_serial_.store(h.serial);
+  }
+
+  // A VT_MESSAGE event's payload (the record after its header).
+  void vt_message(const uint8_t* record, size_t size) {
+    if (size < sizeof(RgfxVtHostMessage)) return;
+    RgfxVtHostMessage m;
+    memcpy(&m, record, sizeof m);
+    if (m.length > size - RGFX_VT_HOST_MESSAGE_BYTES_OFFSET) return;
+    vt_forward(record + RGFX_VT_HOST_MESSAGE_BYTES_OFFSET, m.length);
+  }
+
+  // The VT ring's messages through `produced` (a VT_RING event's).
+  void vt_ring(uint64_t produced) {
+    volatile uint8_t* ring = region_ + RGFX_VT_RING_OFFSET;
+    const uint64_t data = RGFX_VT_RING_DATA_SIZE;
+    if (static_cast<int64_t>(produced - vt_consumed_) <= 0) return;
+    if (produced - vt_consumed_ > data) {
+      say("VideoToolbox: the ring ran %llu bytes ahead", (unsigned long long)(produced - vt_consumed_));
+      vt_consumed_ = produced;
+    }
+    while (vt_consumed_ != produced) {
+      const uint64_t at = vt_consumed_ % data, left = data - at;
+      uint32_t words[2];
+      memcpy(words, const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at), sizeof words);
+      if (words[0] == RGFX_MSG_PAD) {
+        vt_consumed_ += left;
+        continue;
+      }
+      if (words[1] < 16 || words[1] % 8 || words[1] > left || words[1] > produced - vt_consumed_) {
+        say("VideoToolbox: a broken record on the ring (type %u, size %u)", words[0], words[1]);
+        vt_consumed_ = produced;
+        break;
+      }
+      if (words[0] == RGFX_EVT_VT_MESSAGE) {
+        std::vector<uint8_t> record(words[1]);
+        memcpy(record.data(), const_cast<uint8_t*>(ring + RGFX_RING_HEADER_SIZE + at), words[1]);
+        vt_message(record.data(), record.size());
+      }
+      vt_consumed_ += words[1];
+    }
+    store64(ring + kConsumer, vt_consumed_);
   }
 
   // The last records of a ring, as "type/seqno" (an answer's command buffer after ':').
@@ -1089,6 +1239,16 @@ class Host {
             continue;
           }
           if (h.type == RGFX_EVT_COMPLETE && present_answered(h.seqno, status_of(bytes))) continue;
+          if (h.type == RGFX_EVT_VT_MESSAGE) {
+            vt_message(bytes.data(), bytes.size());
+            continue;
+          }
+          if (h.type == RGFX_EVT_VT_RING && bytes.size() >= sizeof(RgfxVtRing)) {
+            RgfxVtRing r;
+            memcpy(&r, bytes.data(), sizeof r);
+            vt_ring(r.produced);
+            continue;
+          }
           std::lock_guard<std::mutex> hold(lock_);
           auto it = waiters_.find(h.seqno);
           if (it != waiters_.end() && it->second.type == h.type) {
@@ -3356,6 +3516,12 @@ class Host {
   uint64_t size_ = 0;
   int region_fd_ = -1;
   uint64_t features_ = 0, taken_ = 0;
+  // VideoToolbox's: the host messages' listeners (kVtListen), the last message's serial, and
+  // the VT ring's consumer (the service thread's).
+  std::mutex vt_lock_;
+  std::vector<int> vt_listeners_;
+  std::atomic<uint64_t> vt_serial_{0};
+  uint64_t vt_consumed_ = 0;
   uint32_t features_ext_ = 0;
 
   std::mutex irq_lock_;  // raised_

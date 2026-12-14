@@ -729,6 +729,72 @@ bool pages_for_gpu(uint32_t id, uint64_t base, uint64_t length, uint64_t* at, ui
   return true;
 }
 
+bool ram_block(uint64_t len, uint32_t* id, uint64_t* addr, uint64_t* ram_at) {
+  int ram_fd = -1;
+  uint64_t ram_size = 0, at = 0;
+  Props p = {};
+  p.alloc_size = len;
+  const uint64_t ram_len = kStatePage + len;
+  if (!gpu::surface_ram(&ram_fd, &ram_size)) return false;
+  uint32_t made = 0;
+  {
+    shm::Hold h(g->lock);
+    if (!ram_room(ram_len, ram_size, &at)) return false;
+    for (auto& s : g->s)
+      if (!s.used) {
+        made = g->next_id++;
+        s = {true, made, 1, p, true, false, false, at, ram_len};
+        break;
+      }
+  }
+  if (!made) return false;
+  Local l;
+  if (!attach(made, len, true, &l, true, at)) {
+    drop_global(made);
+    return false;
+  }
+  *id = made;
+  *addr = l.addr + kStatePage;
+  *ram_at = at + kStatePage;
+  return true;
+}
+
+void ram_block_free(uint32_t id) { unhold(id); }
+
+bool lend(uint32_t id, gpulink::VtSurface* out) {
+  Props p;
+  uint64_t ram_at;
+  bool on_gpu;
+  {
+    shm::Hold h(g->lock);
+    Surface* s = find(id);
+    if (!s || !s->in_ram) return false;
+    s->refs++;  // held until the host lets go of the lend (unlend)
+    p = s->p, ram_at = s->ram_at, on_gpu = s->on_gpu;
+  }
+  // What the GPU drew is in the pages, and its next use of the surface reads them again.
+  if (on_gpu) gpu::surface_lock(id, false);
+  *out = {};
+  out->at = ram_at + kStatePage;
+  out->length = p.alloc_size;
+  out->id = id;
+  out->format = p.pixel_format;
+  out->width = static_cast<uint32_t>(p.width);
+  out->height = static_cast<uint32_t>(p.height);
+  out->planes = p.plane_count;
+  if (p.plane_count == 0) {
+    out->plane[0] = {0, static_cast<uint32_t>(p.bytes_per_row), static_cast<uint32_t>(p.width),
+                     static_cast<uint32_t>(p.height), 0};
+  } else {
+    for (uint32_t i = 0; i < 2 && i < p.plane_count; i++)
+      out->plane[i] = {p.planes[i].offset, static_cast<uint32_t>(p.planes[i].bytes_per_row),
+                       static_cast<uint32_t>(p.planes[i].width), static_cast<uint32_t>(p.planes[i].height), 0};
+  }
+  return true;
+}
+
+void unlend(uint32_t id) { drop_global(id); }
+
 void cpu_reads(uint32_t id) {
   Local l;
   if (local(id, &l) && word(l, kStOnGpu)->load(std::memory_order_relaxed)) gpu::surface_lock(id, true);
