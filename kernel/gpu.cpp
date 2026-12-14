@@ -16,6 +16,7 @@
 #include <sys/socket.h>
 #include <sys/syscall.h>
 #include <sys/un.h>
+#include <linux/vm_sockets.h>
 #include <unistd.h>
 
 #include <algorithm>
@@ -197,7 +198,23 @@ bool adopt(const char* from, const std::vector<uint8_t>& bytes) {
 // The host's socket, "" for none. Set before the first fork.
 std::string g_host;
 sockaddr_in g_tcp{};
-bool tcp() { return g_tcp.sin_family == AF_INET; }
+// vsock:CID:PORT, the host of a VMM that joins the guest's vsock to the host (libkrun): the same
+// stream and the same huge pages as TCP.
+sockaddr_vm g_vsock{};
+// A host on a stream (TCP or vsock), whose device lies over the VM's own RAM.
+bool tcp() { return g_tcp.sin_family == AF_INET || g_vsock.svm_family == AF_VSOCK; }
+
+bool resolve_vsock() {
+  unsigned cid = 0, port = 0;
+  int end = 0;
+  if (sscanf(g_host.c_str(), "vsock:%u:%u%n", &cid, &port, &end) != 2 ||
+      end != static_cast<int>(g_host.size()))
+    return false;
+  g_vsock.svm_family = AF_VSOCK;
+  g_vsock.svm_cid = cid;
+  g_vsock.svm_port = port;
+  return true;
+}
 // All clients inherit this file, including across client close and guest exec.
 int g_huge_fd = -1;
 // TCP: the surface RAM's huge page, and where this process has all of it (0: not yet).
@@ -271,6 +288,14 @@ std::map<uint64_t, uint64_t> g_blocks;  // region offset -> bytes, mapped in the
 int g_opens = 0;  // the 'RGFX' connections this process holds
 
 int dial() {
+  if (g_vsock.svm_family == AF_VSOCK) {
+    int fd = socket(AF_VSOCK, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd >= 0 && connect(fd, reinterpret_cast<sockaddr*>(&g_vsock), sizeof g_vsock)) {
+      ::close(fd);
+      return -1;
+    }
+    return fd;
+  }
   if (tcp()) {
     int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     int one = 1;
@@ -567,7 +592,8 @@ bool use_record(const char* host_path) {
 
 bool use_host(const char* socket_path) {
   g_host = socket_path;
-  const bool valid = g_host.starts_with("tcp:") ? resolve_tcp() :
+  const bool valid = g_host.starts_with("tcp:")     ? resolve_tcp() :
+                     g_host.starts_with("vsock:") ? resolve_vsock() :
                      !g_host.empty() && g_host.size() < sizeof(sockaddr_un{}.sun_path);
   if (!valid) {
     logf("ikernel: --gpu %s: not a socket's name", socket_path);

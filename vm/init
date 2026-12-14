@@ -41,9 +41,13 @@ trap shutdown EXIT TERM INT "$power_signal"
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mountpoint -q /dev || mount -t devtmpfs devtmpfs /dev
-# Under Virtualization.framework the console is virtio's hvc0. Under QEMU (the app's Mac GPU
-# mode) it is the PL011 UART, and carryseed.gpu=tcp:HOST:PORT names the Mac's GPU host.
+# Under Virtualization.framework and libkrun the console is virtio's hvc0. Under QEMU (the app's
+# Mac GPU mode) it is the PL011 UART. carryseed.gpu= names the Mac's GPU host: tcp:HOST:PORT
+# under QEMU, whose user network carries the app's ports; vsock:2:PORT under libkrun, which
+# joins vsock to the Mac as Virtualization.framework does.
 gpu_host=$(sed -n 's/.*carryseed\.gpu=\([^ ]*\).*/\1/p' /proc/cmdline)
+tcp_ports=
+case "$gpu_host" in tcp:*) tcp_ports=1 ;; esac
 if [ -c /dev/hvc0 ]; then exec >/dev/hvc0 2>&1; else exec >/dev/ttyAMA0 2>&1; fi
 log "Mounting writable directories"
 for dir in /run /tmp /var/tmp /var/log /root; do
@@ -57,15 +61,20 @@ mount -t devpts devpts /dev/pts
 busybox hostname carryseed
 # A direct host shutdown signal also works without an ACPI event daemon. QEMU has no vsock on
 # macOS: there the app reaches the guest's ports by TCP forwards instead.
-if [ -n "$gpu_host" ]; then
+if [ -n "$tcp_ports" ]; then
     socat TCP-LISTEN:27044,reuseaddr EXEC:'/bin/kill -TERM 1' &
 else
     socat VSOCK-LISTEN:27044,reuseaddr EXEC:'/bin/kill -TERM 1' &
 fi
 log "Configuring networking"
 ip link set lo up
-ip link set eth0 up
-busybox udhcpc -i eth0 -q -n -s /sbin/carryseed-dhcp
+# libkrun without a network proxy has no eth0: iOS then runs offline.
+if [ -e /sys/class/net/eth0 ]; then
+    ip link set eth0 up
+    busybox udhcpc -i eth0 -q -n -s /sbin/carryseed-dhcp
+else
+    log "No network device"
+fi
 log "Checking data disk"
 test -b /dev/vdb
 if ! dumpe2fs -h /dev/vdb >/dev/null 2>&1; then
@@ -75,9 +84,10 @@ if ! dumpe2fs -h /dev/vdb >/dev/null 2>&1; then
     mkfs.ext4 -F -L carryseed-data /dev/vdb
 fi
 mount -t ext4 /dev/vdb /data
-if [ -n "$gpu_host" ]; then
+[ -z "$gpu_host" ] || export IDROID_GPU_HOST="$gpu_host"
+if [ -n "$tcp_ports" ]; then
     # QEMU's forwards arrive from its user network, not from 127.0.0.1.
-    export IDROID_CAMERA_BIND=0.0.0.0 IDROID_GPU_HOST="$gpu_host"
+    export IDROID_CAMERA_BIND=0.0.0.0
 else
     log "Starting vsock relay"
     /usr/bin/python3 -I /sbin/carryseed-vsock-relay 27042 27043 8080 27045 27046 &

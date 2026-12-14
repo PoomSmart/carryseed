@@ -1,0 +1,133 @@
+From dbe0d63629580bac203a5f957ef77eacc9f8182e Mon Sep 17 00:00:00 2001
+From: Everett <everettjf@live.com>
+Date: Mon, 14 Dec 2026 11:01:47 -0800
+Subject: [PATCH] macos: back guest RAM with a caller's shared memory object
+ (krun_set_ram_fd)
+
+So that another process can map the guest's memory: Carryseed's gpu-host
+creates its GPU device over the guest's huge pages.
+
+Upstream-Status: Pending
+Signed-off-by: Everett <everettjf@live.com>
+---
+ include/libkrun.h        | 15 +++++++++++++++
+ src/libkrun/src/lib.rs   | 16 ++++++++++++++++
+ src/vmm/src/builder.rs   | 26 ++++++++++++++++++++++++--
+ src/vmm/src/resources.rs |  4 ++++
+ 4 files changed, 59 insertions(+), 2 deletions(-)
+
+diff --git a/include/libkrun.h b/include/libkrun.h
+index e6d44baf..e5e8865e 100644
+--- a/include/libkrun.h
++++ b/include/libkrun.h
+@@ -1058,6 +1058,21 @@ int32_t krun_set_nested_virt(uint32_t ctx_id, bool enabled);
+  */
+ int32_t krun_set_reset_exit_code(uint32_t ctx_id, uint8_t code);
+ 
++/**
++ * Backs the guest's RAM with a shared memory object of the caller's (from shm_open(), or a
++ * file), mapped shared from offset 0 at the RAM's first guest-physical address (0x80000000 on
++ * aarch64 without firmware), so that another process can map the guest's memory too. The object
++ * must be at least as large as the RAM, and stay open until the VM starts.
++ *
++ * Arguments:
++ *  "ctx_id" - the configuration context ID.
++ *  "fd"     - the shared memory object's descriptor.
++ *
++ * Returns:
++ *  Zero on success or a negative error number on failure.
++ */
++int32_t krun_set_ram_fd(uint32_t ctx_id, int fd);
++
+ /**
+  * Check the system if Nested Virtualization is supported
+  *
+diff --git a/src/libkrun/src/lib.rs b/src/libkrun/src/lib.rs
+index cd984678..5338de9a 100644
+--- a/src/libkrun/src/lib.rs
++++ b/src/libkrun/src/lib.rs
+@@ -1960,6 +1960,22 @@ pub unsafe extern "C" fn krun_set_nested_virt(ctx_id: u32, enabled: bool) -> i32
+     }
+ }
+ 
++#[allow(clippy::missing_safety_doc)]
++#[no_mangle]
++pub unsafe extern "C" fn krun_set_ram_fd(ctx_id: u32, fd: i32) -> i32 {
++    if fd < 0 {
++        return -libc::EINVAL;
++    }
++    match CTX_MAP.lock().unwrap().entry(ctx_id) {
++        Entry::Occupied(mut ctx_cfg) => {
++            let cfg = ctx_cfg.get_mut();
++            cfg.vmr.ram_fd = Some(fd);
++            KRUN_SUCCESS
++        }
++        Entry::Vacant(_) => -libc::ENOENT,
++    }
++}
++
+ #[allow(clippy::missing_safety_doc)]
+ #[no_mangle]
+ pub unsafe extern "C" fn krun_set_reset_exit_code(ctx_id: u32, code: u8) -> i32 {
+diff --git a/src/vmm/src/builder.rs b/src/vmm/src/builder.rs
+index 0281dd04..c3894994 100644
+--- a/src/vmm/src/builder.rs
++++ b/src/vmm/src/builder.rs
+@@ -1575,8 +1575,30 @@ pub fn create_guest_memory(
+ 
+     arch_mem_regions.extend(shm_manager.regions());
+ 
+-    let guest_mem = GuestMemoryMmap::from_ranges(&arch_mem_regions)
+-        .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
++    // RAM backed by the caller's shared memory object, where one was given (krun_set_ram_fd).
++    let ram_file = match vm_resources.ram_fd {
++        Some(fd) => {
++            // SAFETY: the caller keeps the descriptor open for the VM's life; duplicate it so the
++            // mapping owns its own.
++            let dup = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
++            if dup < 0 {
++                return Err(StartMicrovmError::GuestMemoryMmap(format!(
++                    "ram fd {fd}: {}",
++                    io::Error::last_os_error()
++                )));
++            }
++            Some(Arc::new(unsafe { File::from_raw_fd(dup) }))
++        }
++        None => None,
++    };
++    let guest_mem = GuestMemoryMmap::from_ranges_with_files(arch_mem_regions.iter().map(|&(addr, len)| {
++        let file = ram_file
++            .as_ref()
++            .filter(|_| addr.raw_value() == arch_mem_info.ram_start_addr)
++            .map(|f| vm_memory::FileOffset::from_arc(f.clone(), 0));
++        (addr, len, file)
++    }))
++    .map_err(|e| StartMicrovmError::GuestMemoryMmap(format!("{e:?}")))?;
+ 
+     // Before anything is written to RAM, which this throws away.
+     #[cfg(target_os = "macos")]
+diff --git a/src/vmm/src/resources.rs b/src/vmm/src/resources.rs
+index 14178486..9c2ee381 100644
+--- a/src/vmm/src/resources.rs
++++ b/src/vmm/src/resources.rs
+@@ -184,6 +184,9 @@ pub struct VmResources {
+     pub nested_enabled: bool,
+     /// The process exit code when the guest resets instead of powering off.
+     pub reset_exit_code: Option<u8>,
++    /// A shared memory object of the caller's that backs the guest's RAM, mapped shared from
++    /// offset 0 at the RAM's first address, so that other processes can map it too.
++    pub ram_fd: Option<RawFd>,
+     /// Whether to enable split irqchip
+     pub split_irqchip: bool,
+     /// Do not create an implicit console device in the guest
+@@ -448,6 +451,7 @@ mod tests {
+             smbios_oem_strings: None,
+             nested_enabled: false,
+             reset_exit_code: None,
++            ram_fd: None,
+             split_irqchip: false,
+             disable_implicit_console: false,
+             serial_consoles: Vec::new(),
+-- 
+2.54.0 (Apple Git-157)
+

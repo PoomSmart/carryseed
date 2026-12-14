@@ -5,8 +5,11 @@
 //   gpu-host [-v] [--display RELAY [--mode WxH]] [--surface-ram MiB] SOCKET
 //                                                   ("@name": the abstract namespace)
 //   gpu-host --tcp PORT --guest-ram FILE [--guest-ram-base 0x40000000]
+//   gpu-host --unix PATH --guest-ram FILE [--guest-ram-base 0x80000000]
 //
-// TCP trusts the VM to name its own RAM. Use only on an isolated network.
+// With the guest's RAM (QEMU's shared node, or libkrun's krun_set_ram_fd), calls are framed on
+// a stream: TCP on loopback, or a Unix socket that the VMM joins to the guest's vsock. Either
+// trusts the VM to name its own RAM.
 //
 // It holds reims-vgpu's graphics device (libreims_vgpu, on this host's Vulkan) and does for
 // each guest process what the guest's accelerator kext does on a Mac: the device's start, the
@@ -3512,6 +3515,7 @@ int main(int argc, char** argv) {
 #endif
   const char* ram_path = nullptr;
   const char* port = nullptr;
+  const char* unix_path = nullptr;  // --unix: a stream socket, with --guest-ram
   bool base_set = false;
   uint32_t mode_width = 1170, mode_height = 2532;
   uint64_t surface_ram_mib = 1024;
@@ -3520,6 +3524,8 @@ int main(int argc, char** argv) {
       g_verbose = true;
     } else if (!strcmp(argv[arg], "--tcp") && arg + 1 < argc) {
       port = argv[++arg];
+    } else if (!strcmp(argv[arg], "--unix") && arg + 1 < argc) {
+      unix_path = argv[++arg];
     } else if (!strcmp(argv[arg], "--guest-ram") && arg + 1 < argc) {
       ram_path = argv[++arg];
     } else if (!strcmp(argv[arg], "--guest-ram-base") && arg + 1 < argc) {
@@ -3562,11 +3568,13 @@ int main(int argc, char** argv) {
       break;
     }
   }
-  if (port ? (argc != arg || !ram_path) : (argc - arg != 1 || ram_path || base_set)) {
+  if ((port && unix_path) ||
+      (port || unix_path ? (argc != arg || !ram_path) : (argc - arg != 1 || ram_path || base_set))) {
     fprintf(stderr,
             "usage: gpu-host [-v] [--trace|--trace-draws] [--display RELAY [--mode WxH]] [--surface-ram MiB] [--no-batch]\n"
             "                [--no-frame-hint] [--driver DIR] SOCKET\n"
             "       gpu-host [options] --tcp PORT --guest-ram FILE [--guest-ram-base 0x40000000]\n"
+            "       gpu-host [options] --unix PATH --guest-ram FILE [--guest-ram-base ADDR]\n"
             "  SOCKET           \"@name\" is a socket in the abstract namespace\n"
             "  --surface-ram N  the IOSurfaces' memory, which the GPU uses in place: N MiB (1024; 0: none,\n"
             "                   every surface is copied)\n"
@@ -3590,7 +3598,7 @@ int main(int argc, char** argv) {
   sockaddr_un addr{};
 #endif
   signal(SIGPIPE, SIG_IGN);
-  const char* path = port ? port : argv[arg];
+  const char* path = port ? port : unix_path ? unix_path : argv[arg];
   int listener;
   sockaddr_in inet{};
   sockaddr* address;
@@ -3610,6 +3618,30 @@ int main(int argc, char** argv) {
     address = reinterpret_cast<sockaddr*>(&inet);
     addr_len = sizeof inet;
     listener = socket(AF_INET, SOCK_STREAM, 0);
+    if (listener >= 0 && fcntl(listener, F_SETFD, FD_CLOEXEC) < 0) return 1;
+  } else if (unix_path) {
+    // /dev/fd/N: a descriptor inherited from the VMM (a shared memory object, which macOS does
+    // not reopen by that path).
+    int inherited = -1;
+    if (sscanf(ram_path, "/dev/fd/%d", &inherited) == 1 && inherited >= 0)
+      guest_ram = fcntl(inherited, F_DUPFD_CLOEXEC, 3);
+    else
+      guest_ram = open(ram_path, O_RDWR | O_CLOEXEC);
+    if (guest_ram < 0) {
+      say("cannot open %s: %s", ram_path, strerror(errno));
+      return 1;
+    }
+    static sockaddr_un stream{};
+    stream.sun_family = AF_UNIX;
+    if (strlen(unix_path) >= sizeof stream.sun_path) {
+      say("a socket path of %zu bytes", strlen(unix_path));
+      return 2;
+    }
+    strcpy(stream.sun_path, unix_path);
+    unlink(unix_path);
+    address = reinterpret_cast<sockaddr*>(&stream);
+    addr_len = sizeof stream;
+    listener = socket(AF_UNIX, SOCK_STREAM, 0);
     if (listener >= 0 && fcntl(listener, F_SETFD, FD_CLOEXEC) < 0) return 1;
   } else {
 #ifdef __linux__
@@ -3675,7 +3707,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     int one = 1;
-    if (tcp() && setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one)) {
+    if (port && setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one)) {
       close(fd);
       continue;
     }

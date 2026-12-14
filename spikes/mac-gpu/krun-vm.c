@@ -1,0 +1,152 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// The Carryseed VM on libkrun, with the Mac's GPU (docs/mac-gpu.md): libkrun in place of QEMU.
+//
+//   krun-vm KRUN.dylib GPU-HOST IMAGE ROOTFS DATA SOCKETS-DIR CPUS RAM-MIB
+//
+// The guest's RAM is one anonymous shared memory object (shm_open, never on disk), which
+// libkrun maps as the RAM (krun_set_ram_fd, a patch of ours) and gpu-host maps too
+// (--guest-ram /dev/fd/N): the guest's 1 GiB huge pages, the GPU region and the surface RAM, lie
+// in it wherever the guest's kernel puts them. ikernel reaches gpu-host through vsock port 5555,
+// which libkrun joins to SOCKETS-DIR/gpu.sock; the service's ports (27042 panel ... 27046 camera)
+// and 27044 (shutdown) are SOCKETS-DIR/PORT.sock, which the Mac side connects to, as to the
+// Virtualization.framework VM's vsock. The VM's console goes to SOCKETS-DIR/console.log.
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <signal.h>
+#include <spawn.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+extern char** environ;
+
+#define RAM_BASE "0x80000000"  // libkrun's aarch64 RAM, without firmware
+static const uint32_t ports[] = {27042, 27043, 27044, 27045, 27046, 8080};
+
+static void* krun;
+static void* sym(const char* name) {
+  void* f = dlsym(krun, name);
+  if (!f) {
+    fprintf(stderr, "krun-vm: %s: %s\n", name, dlerror());
+    exit(1);
+  }
+  return f;
+}
+#define CALL(name, ...)                                                          \
+  do {                                                                           \
+    int32_t r = ((int32_t(*)())sym(#name))(__VA_ARGS__);                         \
+    if (r < 0) {                                                                 \
+      fprintf(stderr, "krun-vm: " #name ": %s\n", strerror(-r));                \
+      exit(1);                                                                   \
+    }                                                                            \
+  } while (0)
+
+int main(int argc, char** argv) {
+  if (argc != 9) {
+    fprintf(stderr, "usage: krun-vm KRUN.dylib GPU-HOST IMAGE ROOTFS DATA SOCKETS-DIR CPUS RAM-MIB\n");
+    return 2;
+  }
+  const char *lib = argv[1], *gpu_host = argv[2], *image = argv[3], *rootfs = argv[4],
+             *data = argv[5], *dir = argv[6];
+  const int cpus = atoi(argv[7]);
+  const uint64_t ram_mib = strtoull(argv[8], NULL, 10);
+  if (cpus < 1 || cpus > 64 || ram_mib < 4096 || ram_mib % 1024) {
+    fprintf(stderr, "krun-vm: CPUS 1-64, RAM-MIB whole GiB from 4096\n");
+    return 2;
+  }
+
+  // The RAM: named only for the moment it takes to open it.
+  char name[64];
+  snprintf(name, sizeof name, "/carryseed-ram.%d", getpid());
+  int ram = shm_open(name, O_RDWR | O_CREAT | O_EXCL, 0600);
+  if (ram < 0) {
+    perror("krun-vm: shm_open");
+    return 1;
+  }
+  shm_unlink(name);
+  if (ftruncate(ram, (off_t)(ram_mib << 20)) != 0) {
+    perror("krun-vm: ftruncate");
+    return 1;
+  }
+
+  // gpu-host, over the same memory, before the guest can ask for it: it inherits the object.
+  fcntl(ram, F_SETFD, 0);
+  char sock[1024], ram_path[32];
+  snprintf(sock, sizeof sock, "%s/gpu.sock", dir);
+  snprintf(ram_path, sizeof ram_path, "/dev/fd/%d", ram);
+  unlink(sock);
+  char* host_argv[] = {(char*)gpu_host, "--unix", sock, "--guest-ram", ram_path,
+                       "--guest-ram-base", RAM_BASE, NULL};
+  pid_t host;
+  if ((errno = posix_spawn(&host, gpu_host, NULL, NULL, host_argv, environ)) != 0) {
+    perror("krun-vm: gpu-host");
+    return 1;
+  }
+  struct stat st;
+  for (int i = 0; i < 100 && stat(sock, &st) != 0; i++) usleep(100000);
+  if (stat(sock, &st) != 0) {
+    fprintf(stderr, "krun-vm: gpu-host did not listen on %s\n", sock);
+    kill(host, SIGTERM);
+    return 1;
+  }
+
+  // krun_start_enter() exits this process when the guest powers off: a watcher ends gpu-host
+  // then, as it does if this process dies any other way.
+  int alive[2];
+  if (pipe(alive) != 0) return 1;
+  pid_t watcher = fork();
+  if (watcher == 0) {
+    close(alive[1]);
+    char byte;
+    while (read(alive[0], &byte, 1) != 0 && errno == EINTR) {
+    }
+    kill(host, SIGTERM);
+    for (int i = 0; i < 30 && waitpid(host, NULL, WNOHANG) == 0; i++) usleep(100000);
+    kill(host, SIGKILL);
+    _exit(0);
+  }
+  close(alive[0]);
+  fcntl(alive[1], F_SETFD, FD_CLOEXEC);
+
+  // libkrun writes to the Mac side's sockets, which hang up at will: a write to one that has
+  // must fail, not end the VM (SIGPIPE's default).
+  signal(SIGPIPE, SIG_IGN);
+  krun = dlopen(lib, RTLD_NOW);
+  if (!krun) {
+    fprintf(stderr, "krun-vm: %s\n", dlerror());
+    return 1;
+  }
+  ((int32_t (*)(uint32_t))sym("krun_set_log_level"))(getenv("KRUN_LOG") ? atoi(getenv("KRUN_LOG")) : 2);  // warnings, to stderr
+  int32_t ctx = ((int32_t (*)(void))sym("krun_create_ctx"))();
+  if (ctx < 0) return 1;
+  CALL(krun_set_vm_config, ctx, (uint8_t)cpus, (uint32_t)ram_mib);
+  CALL(krun_set_ram_fd, ctx, ram);
+  // Two 1 GiB huge pages: the GPU region and the surface RAM.
+  CALL(krun_set_kernel, ctx, image, 0 /* KRUN_KERNEL_FORMAT_RAW */, NULL,
+       "console=hvc0 root=/dev/vda ro rootfstype=ext4 init=/sbin/carryseed-init quiet "
+       "hugepagesz=1G hugepages=2 carryseed.gpu=vsock:2:5555");
+  CALL(krun_disable_implicit_init, ctx);
+  CALL(krun_add_disk2, ctx, "root", rootfs, 0 /* KRUN_DISK_FORMAT_RAW */, true);
+  CALL(krun_add_disk2, ctx, "data", data, 0, false);
+  CALL(krun_disable_implicit_vsock, ctx);
+  CALL(krun_add_vsock, ctx, 0u);  // no TSI: the guest's kernel is our own
+  CALL(krun_add_vsock_port2, ctx, 5555u, sock, false);
+  for (size_t i = 0; i < sizeof ports / sizeof *ports; i++) {
+    char path[1024];
+    snprintf(path, sizeof path, "%s/%u.sock", dir, ports[i]);
+    unlink(path);
+    CALL(krun_add_vsock_port2, ctx, ports[i], path, true);
+  }
+  char console[1024];
+  snprintf(console, sizeof console, "%s/console.log", dir);
+  CALL(krun_set_console_output, ctx, console);
+  CALL(krun_start_enter, ctx);
+  return 1;
+}
