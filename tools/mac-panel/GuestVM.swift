@@ -8,7 +8,9 @@ private func systemError() -> NSError {
 }
 
 // The service's TCP ports in the VM (panel, audio, web, volume, camera) reach the app as local
-// TCP ports on 127.0.0.1. Each connection uses VZ vsock or a QEMU host forward.
+// TCP ports on 127.0.0.1. Each connection opens a vsock connection to the same port in the guest:
+// Virtualization.framework's, or libkrun's (the Mac GPU mode), which krun-vm offers as a Unix
+// socket for each port. In the guest vm/vsock-relay connects it on to the service.
 // Each direction copies on its own thread so screen traffic never holds up touches and keys.
 private func blocking(_ fd: Int32) {
     let flags = fcntl(fd, F_GETFL)
@@ -51,12 +53,31 @@ private func loopbackListener() throws -> (Int32, UInt16) {
     return (listener, UInt16(bigEndian: address.sin_port))
 }
 
+func connectUnix(_ path: String) -> Int32? {
+    var address = sockaddr_un()
+    address.sun_family = sa_family_t(AF_UNIX)
+    address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+    guard path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { return nil }
+    withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    var one: Int32 = 1
+    _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
+    let connected = withUnsafePointer(to: &address) {
+        $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+            connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size)) == 0
+        }
+    }
+    if !connected { close(fd); return nil }
+    return fd
+}
+
 final class PortBridge: @unchecked Sendable {
     let guestPort: UInt32
     private(set) var port: UInt16 = 0
     private let listener: Int32
     private let lock = NSLock()
-    @MainActor var forward: UInt16?
+    @MainActor var forward: String?  // the libkrun VM's socket for this port
     private var _device: VZVirtioSocketDevice?
     @MainActor var device: VZVirtioSocketDevice? {
         get { lock.withLock { _device } }
@@ -92,7 +113,7 @@ final class PortBridge: @unchecked Sendable {
             DispatchQueue.main.async { [self] in
                 if let forward {
                     DispatchQueue.global().async {
-                        guard let guest = connectLoopback(forward) else { close(client); return }
+                        guard let guest = connectUnix(forward) else { close(client); return }
                         Self.relay(client, guest)
                     }
                     return
@@ -128,7 +149,8 @@ final class GuestVM: NSObject, @MainActor VZVirtualMachineDelegate {
     private let gpuBin = Bundle.main.resourceURL?.appendingPathComponent("gpu/bin")
     var gpuAvailable: Bool {
         guard let gpuBin else { return false }
-        return ["gpu-host", "qemu-system-aarch64"].allSatisfy {
+        let lib = gpuBin.deletingLastPathComponent().appendingPathComponent("lib/libkrun.dylib")
+        return files.fileExists(atPath: lib.path) && ["gpu-host", "krun-vm"].allSatisfy {
             files.isExecutableFile(atPath: gpuBin.appendingPathComponent($0).path)
         }
     }
@@ -342,175 +364,95 @@ final class GuestVM: NSObject, @MainActor VZVirtualMachineDelegate {
     }
 }
 
-// One owner per boot. A restart may reuse the bridges and disk only once both children exit.
+// One owner per boot. A restart may reuse the bridges and disk only once krun-vm exits.
 @MainActor
 private final class GPUBoot {
-    private let host = Process()
-    private let qemu = Process()
-    private let events = AsyncStream<String?>.makeStream()
+    private let vm = Process()
+    private let exited = AsyncStream<String?>.makeStream()
     var stopRequested = false {
-        didSet { events.continuation.yield(nil) }
+        didSet { exited.continuation.yield(nil) }
     }
 
-    private func launch(_ process: Process, _ executable: URL, _ args: [String], log: URL) throws {
-        let output = try FileHandle.createLog(log)
-        process.executableURL = executable
-        process.arguments = args
-        process.standardOutput = output
-        process.standardError = output
-        process.standardInput = FileHandle.nullDevice
-        let continuation = events.continuation
-        process.terminationHandler = { child in
-            continuation.yield("\(executable.lastPathComponent) exited unexpectedly (\(child.terminationStatus)). See \(log.path).")
-        }
-        try process.run()
-    }
-
+    // krun-vm (spikes/mac-gpu/krun-vm.c): the guest's RAM in shared memory, gpu-host over it, and
+    // libkrun's VM with every port a socket in `sockets`. gpu-host's output goes to its log.
     func run(bin: URL, resources: URL, disk: URL, log: URL, cpu: Int, memory: Int,
              bridges: [PortBridge], ready: () -> Void) async -> String? {
         guard !stopRequested else { return nil }
-        let support = disk.deletingLastPathComponent()
-        let home = support.appendingPathComponent("gpu")
-        let ram = support.appendingPathComponent("gpu.bin")
-        let logs = log.deletingLastPathComponent()
-        let hostLog = logs.appendingPathComponent("gpu-host.log")
-        // Keep the path below sockaddr_un's limit even with a long per-user TMPDIR.
+        let home = disk.deletingLastPathComponent().appendingPathComponent("gpu")
+        let hostLog = log.deletingLastPathComponent().appendingPathComponent("gpu-host.log")
+        // Keep the sockets' paths below sockaddr_un's limit even with a long per-user TMPDIR.
         var template = Array("/tmp/carryseed.XXXXXXXX".utf8CString)
         guard mkdtemp(&template) != nil else { return systemError().localizedDescription }
-        let temp = URL(fileURLWithPath: String(cString: template))
-        let qmp = temp.appendingPathComponent("qmp").path
-        defer {
-            events.continuation.finish()
-            try? FileManager.default.removeItem(at: temp)
-            try? FileManager.default.removeItem(at: ram)
-        }
+        let sockets = String(cString: template)
+        defer { try? FileManager.default.removeItem(atPath: sockets) }
         var failure: String?
-        var forwards = [UInt32: UInt16]()
         do {
             try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
-            if unlink(ram.path) != 0 && errno != ENOENT { throw systemError() }
-            let fd = open(ram.path, O_CREAT | O_EXCL | O_RDWR | O_CLOEXEC, 0o600)
-            guard fd >= 0 else { throw systemError() }
-            defer { close(fd) }
-            guard ftruncate(fd, 3072 << 20) == 0 else { throw systemError() }
-            let base = "0x" + String(0x40000000 + (memory << 20), radix: 16)
-            let (listener, port) = try loopbackListener()
-            close(listener)
             var env = ProcessInfo.processInfo.environment
             env["HOME"] = home.path
             env["TMPDIR"] = home.path
-            host.environment = env
-            try launch(host, bin.appendingPathComponent("gpu-host"),
-                       ["--tcp", String(port), "--guest-ram", ram.path, "--guest-ram-base", base], log: hostLog)
-            let deadline = ContinuousClock.now + .seconds(10)
-            while host.isRunning && !stopRequested {
-                if try Data(contentsOf: hostLog).range(of: Data("listening on".utf8)) != nil { break }
+            vm.environment = env
+            vm.executableURL = bin.appendingPathComponent("krun-vm")
+            // Two 1 GiB huge pages (the GPU region, the surface RAM) come out of the guest's RAM.
+            vm.arguments = [
+                bin.deletingLastPathComponent().appendingPathComponent("lib/libkrun.dylib").path,
+                bin.appendingPathComponent("gpu-host").path,
+                resources.appendingPathComponent("Image").path,
+                resources.appendingPathComponent("rootfs.img").path,
+                disk.path, sockets, String(cpu), String(memory + 2048), log.path,
+            ]
+            let output = try FileHandle.createLog(hostLog)
+            vm.standardOutput = output
+            vm.standardError = output
+            vm.standardInput = FileHandle.nullDevice
+            let continuation = exited.continuation
+            vm.terminationHandler = { child in
+                continuation.yield(child.terminationStatus == 0 ? nil :
+                    "The VM exited unexpectedly (\(child.terminationStatus)). See \(hostLog.path).")
+            }
+            try vm.run()
+            // krun-vm makes the port sockets once gpu-host listens, just before the VM starts.
+            let panel = "\(sockets)/27042.sock"
+            let deadline = ContinuousClock.now + .seconds(15)
+            while vm.isRunning && !stopRequested && !FileManager.default.fileExists(atPath: panel) {
                 if ContinuousClock.now >= deadline {
                     throw NSError(domain: "Carryseed", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey: "gpu-host did not start within 10 seconds. See \(hostLog.path)."])
+                        NSLocalizedDescriptionKey: "The VM did not start within 15 seconds. See \(hostLog.path)."])
                 }
                 try await Task.sleep(for: .milliseconds(100))
             }
-            if host.isRunning && !stopRequested {
-                forwards = try reservePorts(bridges.map(\.guestPort) + [27044])
-                let args = arguments(resources: resources, disk: disk, log: log, ram: ram,
-                                     cpu: cpu, memory: memory, port: port, forwards: forwards, qmp: qmp)
-                try launch(qemu, bin.appendingPathComponent("qemu-system-aarch64"), args,
-                           log: logs.appendingPathComponent("qemu.log"))
-                for bridge in bridges { bridge.forward = forwards[bridge.guestPort] }
+            if vm.isRunning && !stopRequested {
+                for bridge in bridges { bridge.forward = "\(sockets)/\(bridge.guestPort).sock" }
                 ready()
             }
-            // First event wins, including a stop during gpu-host startup.
-            for await reason in events.stream { failure = reason; break }
+            // The first event wins: the VM's exit, or a stop.
+            for await reason in exited.stream { failure = reason; break }
         } catch { failure = error.localizedDescription }
 
         bridges.forEach { $0.forward = nil }
-        if qemu.isRunning {
-            if let port = forwards[27044] {
-                await Task.detached { if let fd = connectLoopback(port) { close(fd) } }.value
+        if vm.isRunning {
+            // The guest's own shutdown (vm/init: port 27044), then krun-vm's end.
+            let shutdown = "\(sockets)/27044.sock"
+            await Task.detached { if let fd = connectUnix(shutdown) { close(fd) } }.value
+            await wait(seconds: 15)
+            if vm.isRunning {
+                vm.terminate()
+                await wait(seconds: 3)
             }
-            await wait(qemu, seconds: 15)
-            if qemu.isRunning {
-                await Task.detached { Self.quit(qmp) }.value
-                await wait(qemu, seconds: 1)
-            }
-        }
-        for child in [qemu, host] where child.isRunning {
-            child.terminate()
-            await wait(child, seconds: 2)
-            if child.isRunning {
-                kill(child.processIdentifier, SIGKILL)
-                while child.isRunning { try? await Task.sleep(for: .milliseconds(100)) }
+            if vm.isRunning {
+                kill(vm.processIdentifier, SIGKILL)
+                while vm.isRunning { try? await Task.sleep(for: .milliseconds(100)) }
             }
         }
+        exited.continuation.finish()
         return failure
     }
 
-    // Reserve all ports together so none can be selected twice. Release just before launch.
-    private func reservePorts(_ ports: [UInt32]) throws -> [UInt32: UInt16] {
-        var reservations = [Int32]()
-        defer { reservations.forEach { close($0) } }
-        var forwards = [UInt32: UInt16]()
-        for guest in ports {
-            let (socket, local) = try loopbackListener()
-            reservations.append(socket)
-            forwards[guest] = local
-        }
-        return forwards
-    }
-
-    private func arguments(resources: URL, disk: URL, log: URL, ram: URL, cpu: Int, memory: Int,
-                           port: UInt16, forwards: [UInt32: UInt16], qmp: String) -> [String] {
-        var network = "user,id=n0"
-        for (guest, local) in forwards.sorted(by: { $0.key < $1.key }) {
-            network += ",hostfwd=tcp:127.0.0.1:\(local)-:\(guest)"
-        }
-        func escaped(_ url: URL) -> String { url.path.replacingOccurrences(of: ",", with: ",,") }
-        return [
-            "-machine", "virt,highmem=on", "-accel", "hvf", "-cpu", "host", "-smp", String(cpu),
-            "-m", String(memory + 3072),
-            "-object", "memory-backend-ram,id=m0,size=\(memory)M",
-            "-object", "memory-backend-file,id=m1,mem-path=\(escaped(ram)),size=3072M,share=on",
-            "-numa", "node,nodeid=0,cpus=0-\(cpu - 1),memdev=m0", "-numa", "node,nodeid=1,memdev=m1",
-            "-kernel", resources.appendingPathComponent("Image").path,
-            "-append", "console=ttyAMA0 root=/dev/vda ro rootfstype=ext4 init=/sbin/carryseed-init quiet " +
-                "hugepagesz=1G hugepages=0:0,1:2 carryseed.gpu=tcp:10.0.2.2:\(port)",
-            "-drive", "if=none,id=root,file=\(escaped(resources))/rootfs.img,format=raw,readonly=on",
-            "-device", "virtio-blk-pci,drive=root",
-            "-drive", "if=none,id=data,file=\(escaped(disk)),format=raw,cache=writeback",
-            "-device", "virtio-blk-pci,drive=data",
-            "-netdev", network, "-device", "virtio-net-pci,netdev=n0,romfile=",
-            "-display", "none", "-serial", "file:\(log.path)", "-monitor", "none",
-            "-qmp", "unix:\(qmp),server=on,wait=off",
-        ]
-    }
-
-    private func wait(_ child: Process, seconds: Int) async {
+    private func wait(seconds: Int) async {
         let deadline = ContinuousClock.now + .seconds(seconds)
-        while child.isRunning && ContinuousClock.now < deadline {
+        while vm.isRunning && ContinuousClock.now < deadline {
             try? await Task.sleep(for: .milliseconds(100))
         }
-    }
-
-    nonisolated private static func quit(_ path: String) {
-        var address = sockaddr_un()
-        address.sun_family = sa_family_t(AF_UNIX)
-        address.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-        guard path.utf8.count < MemoryLayout.size(ofValue: address.sun_path) else { return }
-        withUnsafeMutableBytes(of: &address.sun_path) { $0.copyBytes(from: path.utf8) }
-        let fd = socket(AF_UNIX, SOCK_STREAM, 0)
-        guard fd >= 0 else { return }
-        defer { close(fd) }
-        var one: Int32 = 1
-        _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
-        let result = withUnsafePointer(to: &address) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                connect(fd, $0, socklen_t(MemoryLayout<sockaddr_un>.size))
-            }
-        }
-        guard result == 0 else { return }
-        let commands = "{\"execute\":\"qmp_capabilities\"}\r\n{\"execute\":\"quit\"}\r\n"
-        try? FileHandle(fileDescriptor: fd).write(contentsOf: Data(commands.utf8))
     }
 }
 

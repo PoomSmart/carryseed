@@ -11,18 +11,21 @@ if ! command -v brew >/dev/null || [ ! -x "$dist/bin/gpu-host" ] ||
     echo "Skipping Mac GPU: need Homebrew and gpu-host, reims-vgpu-compile and libreims_vgpu in $dist" >&2
     exit 0
 fi
-qemu="$(brew --prefix qemu)/bin/qemu-system-aarch64"
+# The VM: libkrun with our patch, and krun-vm (spikes/mac-gpu/build-libkrun.sh).
+krun_vm="$repo/build/krun-vm"
+krun="$repo/work/src/libkrun/target/release/libkrun.dylib"
 loader="$(brew --prefix vulkan-loader)/lib/libvulkan.1.dylib"
 driver="$(brew --prefix mesa)/lib/libvulkan_kosmickrisp.dylib"
-for file in "$qemu" "$loader" "$driver"; do
+for file in "$krun_vm" "$krun" "$loader" "$driver"; do
     if [ ! -f "$file" ]; then echo "Skipping Mac GPU: missing $file" >&2; exit 0; fi
 done
 mkdir -p "$gpu/bin" "$gpu/lib"
-python3 - "$gpu" "$dist" "$qemu" "$loader" "$driver" <<'PY'
+python3 - "$gpu" "$dist" "$krun_vm" "$krun" "$loader" "$driver" <<'PY'
 from pathlib import Path
 import re, shutil, subprocess, sys
 
-gpu, dist, qemu, loader, driver = map(Path, sys.argv[1:])
+gpu, dist, krun_vm, krun, loader, driver = map(Path, sys.argv[1:])
+ours = (dist, krun_vm.parent, krun.parent)
 sources = {}
 projects = {}
 
@@ -33,7 +36,7 @@ def bundle(src, directory):
             sys.exit(f"Conflicting dependencies: {src} and {sources[dst]}")
         return
     sources[dst] = src.resolve()
-    if dist not in src.parents:
+    if not any(o in src.parents for o in ours):
         keg = next(p for p in src.resolve().parents if (p / ".brew").is_dir())
         projects.setdefault(keg, []).append(src.name)
     shutil.copyfile(src, dst)
@@ -69,14 +72,14 @@ def bundle(src, directory):
     if edits:
         subprocess.run(["install_name_tool", *edits, dst], check=True)
 
-for binary in (qemu, dist / "bin/gpu-host", dist / "bin/reims-vgpu-compile"):
+for binary in (krun_vm, dist / "bin/gpu-host", dist / "bin/reims-vgpu-compile"):
     bundle(binary, "bin")
-for library in (dist / "lib/libreims_vgpu.dylib", loader, driver):
+for library in (dist / "lib/libreims_vgpu.dylib", krun, loader, driver):
     bundle(library, "lib")
 
 # Use the installed keg's formula, not the current Homebrew catalog.
 with (gpu / "LICENSES.txt").open("w") as out:
-    for project in ("reims-vgpu", "metal2vulkan"):
+    for project in ("reims-vgpu", "metal2vulkan", "libkrun"):
         print("==", project, file=out)
         print((Path("../../work/src") / project / "LICENSE").read_text(), file=out)
     for text in sorted(Path("../../work/src/reims-vgpu/LICENSES").glob("*.txt")):
@@ -96,8 +99,8 @@ PY
 set -- --force --sign "${GPU_SIGN_IDENTITY:--}"
 if [ -n "${GPU_SIGN_IDENTITY:-}" ]; then set -- "$@" --options runtime --timestamp; fi
 for file in "$gpu"/lib/* "$gpu"/bin/*; do
-    if [ "${file##*/}" = qemu-system-aarch64 ]; then
-        codesign "$@" --entitlements qemu.entitlements "$file"
+    if [ "${file##*/}" = krun-vm ]; then
+        codesign "$@" --entitlements hypervisor.entitlements "$file"
     else
         codesign "$@" "$file"
     fi

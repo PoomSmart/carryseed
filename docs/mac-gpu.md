@@ -66,11 +66,12 @@ deciding which apps get the device by default.
 
 ## The spike: gpu-host on the Mac, the region in guest RAM (branch `spike/mac-gpu`)
 
-B's blocker is shared memory, and a VMM of our own removes it: the guest's RAM is memory the
-VMM maps, so the Mac can map it too. The spike checks that end to end with QEMU+HVF standing in
-for that VMM (`spikes/mac-gpu/`), before writing one.
+B's blocker is shared memory, and a VMM that lets go of it removes it: the guest's RAM is
+memory the VMM maps, so the Mac can map it too. The spike first checked that end to end with
+QEMU+HVF, then moved to **libkrun** with a small patch of ours (below, "On libkrun"), which the
+app now uses.
 
-**How.** The guest has two NUMA nodes: node 0 is plain RAM, node 1 a small file the Mac maps
+**How (QEMU, `spikes/mac-gpu/qemu.sh`).** The guest has two NUMA nodes: node 0 is plain RAM, node 1 a small file the Mac maps
 too (`memory-backend-file,share=on`; Homebrew's QEMU has no ivshmem on macOS), 3 GiB holding two
 1 GiB huge pages (`hugepagesz=1G hugepages=0:0,1:2`). Backing *all* guest RAM with a file on APFS
 stalled the UI for seconds (`kernel lock … held > 5 s` in kevent); with only the GPU node a file,
@@ -100,12 +101,36 @@ native: reims-vgpu built by its own `cargo xtask dist`, Vulkan on Mesa 26.3 **Ko
 | Camera, frames from a movie (`camsrc.py` or the app's movie source) | live preview ~34 fps, the host near 0% CPU |
 | Taking a photo | saved to DCIM and shown in Photos (needs the surface RAM: without it `IOSurface` textures in place are refused and the capture never completes) |
 
-**In the app.** Settings → General → "Use the Mac's GPU (QEMU, experimental)" (`vmGPU`) boots
-the same layout from the app bundle (`GuestVM.swift`'s `GPUBoot`): gpu-host and QEMU with their
-Homebrew libraries copied in by `tools/mac-panel/bundle-gpu.sh` (QEMU signed with
-`qemu.entitlements` for the hypervisor), the service's ports as QEMU host forwards behind the
-same loopback bridges, shutdown through port 27044 then QMP. `vm/init` reads `carryseed.gpu=`
-from the kernel command line and the entrypoint gives every process the device.
+**On libkrun.** libkrun (Apache-2.0, Hypervisor.framework, `stable-1.19.x`) has a custom kernel
+(`krun_set_kernel`), read-only disks (`krun_add_disk2`) and vsock ports joined to host Unix
+sockets (`krun_add_vsock_port2`), but no way to give or reach the guest's RAM. Our patch
+(`spikes/mac-gpu/libkrun/0001`, `krun_set_ram_fd`) backs the RAM with a caller's shared memory
+object. `krun-vm` (`spikes/mac-gpu/krun-vm.c`, built with libkrun by
+`spikes/mac-gpu/build-libkrun.sh`) makes that object with `shm_open` (anonymous: never on disk,
+so none of the APFS stalls), starts `gpu-host --unix SOCK --guest-ram /dev/fd/N
+--guest-ram-base 0x80000000` over it, and boots with `hugepagesz=1G hugepages=2
+carryseed.gpu=vsock:2:5555`. All of RAM being shared, the huge pages lie in it wherever the
+kernel puts them: no NUMA node. ikernel dials `vsock:2:5555`, which libkrun joins to gpu-host's
+socket (the same stream and pages as `tcp:`); the service's ports and 27044 (shutdown) are
+Unix sockets beside it, reached as Virtualization.framework's vsock is, through the guest's
+vsock relay. The process that runs libkrun must ignore SIGPIPE: a write to a socket the Mac side
+closed otherwise ends the VM. The VM has no network device yet (`vm/init` runs without one).
+
+| Check (libkrun, Apple M6) | Result |
+| --- | --- |
+| Launch to Home Screen | ~25 s, surfaces in place |
+| 2 s drags | 144–150 frames each, no `held > 5 s` |
+| Camera from a movie, a photo | preview, photo saved and shown |
+| Shutdown (27044) | guest powers off, `krun-vm` exits 0, gpu-host ends |
+
+**In the app.** Settings → General → "Use the Mac's GPU (experimental)" (`vmGPU`) runs `krun-vm`
+from the app bundle (`GuestVM.swift`'s `GPUBoot`): `tools/mac-panel/bundle-gpu.sh` copies in
+`krun-vm` (signed with `hypervisor.entitlements`), `libkrun.dylib`, gpu-host and their Homebrew
+libraries (~53 MB), the service's ports go through the same loopback bridges to `krun-vm`'s
+sockets, the console to `vm.log`, gpu-host to `gpu-host.log`, shutdown through 27044 then
+SIGTERM. `vm/init` reads `carryseed.gpu=` from the kernel command line and the entrypoint gives
+every process the device. The QEMU layout stays in `spikes/mac-gpu/qemu.sh` (it reaches the
+host by `tcp:` and QEMU's user network).
 
 **What it took beyond the link.** KosmicKrisp has no fragment shader interlock and no
 `VK_EXT_rasterization_order_attachment_access`, so the device now answers raster order groups
@@ -123,26 +148,17 @@ private range (`fileport::kPrivate`): a low one is a guest's to take.
   macOS asks once, and until it is answered the read waits and the preview stays black.
 - Videos record and save but do not play, as in the VZ mode (`KNOWN-ISSUES.md`: no hardware
   video encoder). reims-vgpu's paravirtual VideoToolbox over the Mac's encoder would be the way.
-- One huge page for all clients: no per-process isolation of the region; the TCP port has no
-  authentication (loopback only). Both are spike shortcuts.
-- The QEMU mode is 3 GiB more memory and ~100 MB more app (`Resources/gpu`); QEMU (GPL-2.0), Mesa (MIT) and their libraries' licenses are
-  listed in the bundle's `LICENSES.txt`.
-- **The VMM.** QEMU is only the stand-in. What the product needs from one: guest RAM, or a
-  range of it, that another process (gpu-host) maps, at a guest-physical address the guest's
-  huge pages come from; virtio block (one read-only), network with port forwards, a console, and
-  a clean shutdown.
-  - **libkrun** (Apache-2.0, Hypervisor.framework; read 2026-12-14 at `main`, its 2.0 builder
-    API, not compatible with 1.x) has a custom kernel (`krun_payload_load_external`), read-only
-    disks (`krun_block_device_set_read_only`), vsock port forwards and consoles, but no way to give
-    or reach the guest's RAM (only `krun_vmm_builder_ram_mib`; it maps RAM itself in 2 MiB
-    blocks), no NUMA, and no huge pages on macOS. It would need a patch of ours: guest RAM, or a
-    second memory range, from a shared object whose descriptor goes to gpu-host.
-  - **Our own VMM** on Hypervisor.framework owns that by construction (`hv_vm_map` of shared
-    memory), at the cost of virtio block, net, console and vsock of our own.
-  - Either way the RAM should be anonymous shared memory (`shm_open`/a Mach memory entry), not a
-    file on APFS, which stalled the guest; with all of RAM shared the NUMA node is no longer
-    needed, only a known range for the huge pages.
-  Next step: patch libkrun for a shared RAM range and boot this rootfs with it.
+- **No network on libkrun.** iOS runs offline in the GPU mode. libkrun's virtio-net wants a
+  user-space proxy on the Mac (gvproxy or passt over `krun_add_net_unixstream`); TSI needs its own
+  guest kernel patches.
+- One huge page for all clients: no per-process isolation of the region; gpu-host trusts the VM
+  to name its own RAM (loopback TCP or the VM's own socket). Both are spike shortcuts.
+- The GPU mode is 2 GiB more memory (the huge pages) and ~53 MB more app (`Resources/gpu`);
+  libkrun (Apache-2.0), Mesa (MIT) and their libraries' licenses are listed in the bundle's
+  `LICENSES.txt`.
+- **The VMM.** libkrun with our patch carries it now. The patch is small and could go
+  upstream; libkrun's `main` (2.0, a builder API) would need it ported. A VMM of our own stays
+  the fallback, at the cost of virtio block, net, console and vsock of our own.
 
 ## Sources
 

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // The Carryseed VM on libkrun, with the Mac's GPU (docs/mac-gpu.md): libkrun in place of QEMU.
 //
-//   krun-vm KRUN.dylib GPU-HOST IMAGE ROOTFS DATA SOCKETS-DIR CPUS RAM-MIB
+//   krun-vm KRUN.dylib GPU-HOST IMAGE ROOTFS DATA SOCKETS-DIR CPUS RAM-MIB [CONSOLE]
 //
 // The guest's RAM is one anonymous shared memory object (shm_open, never on disk), which
 // libkrun maps as the RAM (krun_set_ram_fd, a patch of ours) and gpu-host maps too
@@ -9,7 +9,7 @@
 // in it wherever the guest's kernel puts them. ikernel reaches gpu-host through vsock port 5555,
 // which libkrun joins to SOCKETS-DIR/gpu.sock; the service's ports (27042 panel ... 27046 camera)
 // and 27044 (shutdown) are SOCKETS-DIR/PORT.sock, which the Mac side connects to, as to the
-// Virtualization.framework VM's vsock. The VM's console goes to SOCKETS-DIR/console.log.
+// Virtualization.framework VM's vsock. The VM's console goes to CONSOLE (SOCKETS-DIR/console.log).
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -49,8 +49,8 @@ static void* sym(const char* name) {
   } while (0)
 
 int main(int argc, char** argv) {
-  if (argc != 9) {
-    fprintf(stderr, "usage: krun-vm KRUN.dylib GPU-HOST IMAGE ROOTFS DATA SOCKETS-DIR CPUS RAM-MIB\n");
+  if (argc != 9 && argc != 10) {
+    fprintf(stderr, "usage: krun-vm KRUN.dylib GPU-HOST IMAGE ROOTFS DATA SOCKETS-DIR CPUS RAM-MIB [CONSOLE]\n");
     return 2;
   }
   const char *lib = argv[1], *gpu_host = argv[2], *image = argv[3], *rootfs = argv[4],
@@ -145,7 +145,8 @@ int main(int argc, char** argv) {
     CALL(krun_add_vsock_port2, ctx, ports[i], path, true);
   }
   char console[1024];
-  snprintf(console, sizeof console, "%s/console.log", dir);
+  snprintf(console, sizeof console, "%s", argc == 10 ? argv[9] : "");
+  if (argc != 10) snprintf(console, sizeof console, "%s/console.log", dir);
   CALL(krun_set_console_output, ctx, console);
   CALL(krun_start_enter, ctx);
   return 1;

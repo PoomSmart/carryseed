@@ -1309,10 +1309,10 @@ private final class Settings: NSObject {
                 [NSTextField(labelWithString: "Memory (MiB):"), resource("vmMemory", GuestVM.defaultMemory, GuestVM.memoryRange)],
             ]
             if vm.gpuAvailable {
-                let gpu = NSButton(checkboxWithTitle: "Use the Mac's GPU (QEMU, experimental)",
+                let gpu = NSButton(checkboxWithTitle: "Use the Mac's GPU (experimental)",
                                    target: self, action: #selector(changeGPU))
                 gpu.state = UserDefaults.standard.bool(forKey: "vmGPU") ? .on : .off
-                gpu.toolTip = "Runs Linux under QEMU so iOS draws with this Mac's GPU. Uses 3 GiB more memory."
+                gpu.toolTip = "Runs the VM under libkrun so iOS draws with this Mac's GPU. Uses 2 GiB more memory and has no network yet."
                 rows.append([NSGridCell.emptyContentView, gpu])
             }
             rows += [

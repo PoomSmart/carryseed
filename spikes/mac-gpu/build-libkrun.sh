@@ -29,6 +29,6 @@ CC_LINUX="$CC_LINUX" LIBCLANG_PATH="$llvm" DYLD_FALLBACK_LIBRARY_PATH="$llvm" \
     cargo build --release --features blk --features net
 mkdir -p "$repo/build"
 xcrun clang -O2 -Wall -Wextra -Wno-unused-parameter -Wno-deprecated-non-prototype \
-    "$here/krun-vm.c" -o "$repo/build/krun-vm"
-codesign -f -s - --entitlements "$repo/tools/mac-panel/qemu.entitlements" "$repo/build/krun-vm"
+    -Wl,-headerpad_max_install_names "$here/krun-vm.c" -o "$repo/build/krun-vm"
+codesign -f -s - --entitlements "$repo/tools/mac-panel/hypervisor.entitlements" "$repo/build/krun-vm"
 echo "$src/target/release/libkrun.dylib $repo/build/krun-vm"
