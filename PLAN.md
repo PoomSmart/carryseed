@@ -447,13 +447,14 @@ M1–M4 的成果：Mac 上以 CPU 渲染运行，原生窗口、触控、键盘
 - [x] 内核（照搬 #2113）：`#!` 脚本执行（dpkg 维护脚本需要）、`LOCAL_PEERPID`（installd 核实调用者）、`set_guest_mode` 的权限位修正、`/var/jb/var/mobile` 归 mobile、`kern.idroid.packages`、`--sileo` 与 `--tweaks`、开启时 PATH 加上 `/var/jb`。连同 #2113 的测试：`pathtest`、`pkgspawntest`、`socktest`、`xattrtest` 通过；guest 的 `installtxn` 通过，`bootfixes` 里 #2113 加的两项通过（`multi-spawn` 一项要 `/usr/local/bin/hello`，VM 的根里没有，与此无关）。
 - [x] 另修：`utimes`/`futimes` 把 Darwin `timeval` 的 32 位 `tv_usec` 当 64 位读，填充里的垃圾让 Linux 报 EINVAL，dpkg 解包时 "error setting timestamps"。现按 32 位读，超范围的微秒按 XNU 进位；新 ABI 测试 `tests/abi/utimes.c`，ikernel 与 Mac 的 XNU 记录一致。
 - [x] bootstrap：`fwprep jb`（Go，取代 #2113 的 `SileoBootstrap.java`，`jb_test.go`）。Procursus rootless bootstrap 1900 与 Sileo 2.5.1 在第一次开着开关启动时下载到数据盘（`/data/cache/packages`），按 #2113 固定 SHA-256，不随 App 分发；只在第一次解压（中断可续），之后只刷新我们管理的替身（uicache、sbreload、launchctl、ldrestart、reboot、giveMeRoot），用户删掉的包不恢复；补虚拟包（firmware、cy+os.ios 等，带空文件清单免得 dpkg 警告）。VM 镜像加了 `zstd`。
+- [x] 托管替身用 dpkg 本地 diversion（`Library/dpkg/diversions`）：升级 uikittools 或 Sileo 自更新时，包里的 uicache、giveMeRoot 等装到 `.distrib`，不覆盖我们的替身（实测 dpkg 重装 uikittools 后 uicache 仍是替身）。Sileo 源列表里的数字是「已装几个」，不是总包数，Chariz、Havoc 显示 0 正常。
 - [x] guest：`idroid-installd` 的 `/var/jb` 同步（`jb_sync.h`）、`pkg_spawn.h`、`idroid-pkgclient`，进 rootfs，entrypoint 每次启动复制到 `/usr/libexec`。
 - [x] 插件注入：ikernel 给 SpringBoard 和 App 加 ElleKit / TweakInject 的 `DYLD_INSERT_LIBRARIES`（有插件 dylib 才加；`_SafeMode`、`.eksafemode` 时不加）；只对这些进程放宽 `csops` 报的签名状态。
 - [x] 安全模式：注入的 SpringBoard 连续崩两次，第三次不注入；从崩溃栈找出插件（测试 dylib 被准确认出），Mac App 在主窗口弹出表单（sheet，不阻塞与 VM 的连接），可直接重启 iOS。
 - [x] Mac App：Settings 新增 Packages 页，两个开关和确认框，默认关；开关经 krun-vm 的 `CARRYSEED_PACKAGES` → 内核命令行 `carryseed.packages=` → `vm/init` → entrypoint 给 ikernel 加参数，iOS 重启生效。`GET /api/packages` 报告实际状态、出错原因与安全模式。
 - [x] 许可证：Sileo、Procursus 与各包都在用户打开开关时从上游下载，二进制不进仓库也不进 App；默认源只有 Procursus、Chariz、Havoc（与 #2113 相同）。
 - [x] 验收（真正的 Carryseed.app，数据盘用 APFS 克隆）：Sileo 打开、Featured 加载；装 `tree`、`debianutils` 5.17→5.19 与 `uikittools` 升级、卸载 `tree`；加 ElleKit 源与 0xilis 源，装 ElleKit 1.2 与 Dotless，Sileo 的 Reboot Device 后主屏页点消失（SpringBoard 映射里有注入库），关掉注入冷启动后页点回来、映射里没有；故意崩溃的插件触发安全模式并点名；关掉 Sileo 冷启动，没有 `pkgd.sock`、dpkg status 的 SHA-256 不变、SpringBoard 不注入。
-- [x] 回归（开关默认关）：49 个系统 App 都打开、无崩溃；Reddit、Runestone、Obsidian、X 四个 IPA 装上并打开。NewTerm（#2113 里报 `Exec format error`）未查，列入 KNOWN-ISSUES。
+- [x] 回归（开关默认关）：49 个系统 App 都打开、无崩溃；Reddit、Runestone、Obsidian、X 四个 IPA 装上并打开。NewTerm 3 beta 能开 zsh（#2113 里的 `Exec format error` 这里没有）。
 
 ### 之后（待定）：roothide 方式
 

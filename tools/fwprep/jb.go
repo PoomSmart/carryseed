@@ -9,7 +9,7 @@
 //
 //	fwprep jb -root DIR -cache DIR [-offline]
 //
-// The work is iDroid#2113's (scripts/build-sileo.sh and the app's SileoBootstrap.java), done
+// The work is iDroid#2113's (its scripts/build-sileo.sh and the app's SileoBootstrap.java), done
 // here at boot instead of at build time: the archives are not part of the app.
 package main
 
@@ -181,7 +181,7 @@ func jbSum(p string) string {
 }
 
 // jbUnpack puts the bootstrap and Sileo's package into jb, records Sileo in dpkg's database,
-// and adds what build-sileo.sh added: the default sources and the helpers' stand-ins.
+// and adds what iDroid#2113's build-sileo.sh added: the default sources and the helpers' stand-ins.
 func jbUnpack(jb, bootstrap, sileoDeb string) error {
 	if err := os.MkdirAll(jb, 0o755); err != nil {
 		return err
@@ -570,9 +570,7 @@ func jbRefresh(root, jb string) error {
 		"if [ -p /private/var/mobile/Media/iDroidInbox/.wake ]; then\n" +
 		"  printf '1' > /private/var/mobile/Media/iDroidInbox/.wake 2>/dev/null || true\n" +
 		"fi\nexit 0\n"
-	if err := jbWrapper(filepath.Join(usrBin, "uicache"), []byte(uicache)); err != nil {
-		return err
-	}
+	wrappers := map[string][]byte{filepath.Join(usrBin, "uicache"): []byte(uicache)}
 	if client, err := os.ReadFile(filepath.Join(root, "usr/libexec/idroid-pkgclient")); err == nil {
 		targets := []string{filepath.Join(usrBin, "sbreload"), filepath.Join(usrBin, "ldrestart"),
 			filepath.Join(sbin, "reboot"), filepath.Join(usrBin, "launchctl")}
@@ -580,9 +578,15 @@ func jbRefresh(root, jb string) error {
 			targets = append(targets, filepath.Join(jb, "Applications/Sileo.app/giveMeRoot"))
 		}
 		for _, t := range targets {
-			if err := jbWrapper(t, client); err != nil {
-				return err
-			}
+			wrappers[t] = client
+		}
+	}
+	if err := jbDivert(jb, wrappers); err != nil {
+		return err
+	}
+	for t, b := range wrappers {
+		if err := jbWrapper(t, b); err != nil {
+			return err
 		}
 	}
 	// Maintainer scripts name /bin/sh, which iOS does not have.
@@ -598,6 +602,58 @@ func jbRefresh(root, jb string) error {
 		}
 	}
 	return nil
+}
+
+// jbDivert registers a local dpkg diversion for each stand-in, so a package that ships the
+// file (uikittools' uicache, Sileo's giveMeRoot on a Sileo update) installs its copy beside
+// it as PATH.distrib instead of over it. A packaged copy already in place moves there, as
+// dpkg-divert --rename would.
+func jbDivert(jb string, wrappers map[string][]byte) error {
+	dbPath := filepath.Join(jb, "Library/dpkg/diversions")
+	if !isDir(filepath.Dir(dbPath)) {
+		return nil
+	}
+	db, err := os.ReadFile(dbPath)
+	if err != nil && !os.IsNotExist(err) {
+		return err
+	}
+	have := map[string]bool{}
+	lines := strings.Split(strings.TrimSuffix(string(db), "\n"), "\n")
+	for i := 0; i+2 < len(lines); i += 3 {
+		have[lines[i]] = true
+	}
+	paths := make([]string, 0, len(wrappers))
+	for p := range wrappers {
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	out := db
+	if len(out) > 0 && out[len(out)-1] != '\n' {
+		out = append(out, '\n')
+	}
+	for _, p := range paths {
+		if !isDir(filepath.Dir(p)) {
+			continue
+		}
+		rel, err := filepath.Rel(jb, p)
+		if err != nil {
+			return err
+		}
+		from := "/var/jb/" + filepath.ToSlash(rel)
+		if have[from] {
+			continue
+		}
+		if cur, err := os.ReadFile(p); err == nil && !bytes.Equal(cur, wrappers[p]) && !isFile(p+".distrib") {
+			if err := os.Rename(p, p+".distrib"); err != nil {
+				return err
+			}
+		}
+		out = append(out, from+"\n"+from+".distrib\n:\n"...)
+	}
+	if bytes.Equal(out, db) {
+		return nil
+	}
+	return jbWriteAtomic(dbPath, out, 0o644)
 }
 
 func jbWrapper(p string, b []byte) error {

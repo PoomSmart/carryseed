@@ -170,6 +170,17 @@ func TestJBInstallAndRefresh(t *testing.T) {
 	if !strings.Contains(read(t, filepath.Join(jb, "usr/bin/uicache")), "iDroidInbox/.wake") {
 		t.Fatal("uicache stand-in missing")
 	}
+	// Each stand-in is diverted, so a package upgrade installs its copy beside it.
+	div := read(t, filepath.Join(jb, "Library/dpkg/diversions"))
+	for _, p := range []string{"usr/bin/uicache", "usr/bin/sbreload", "usr/bin/ldrestart", "sbin/reboot",
+		"usr/bin/launchctl", "Applications/Sileo.app/giveMeRoot"} {
+		if want := "/var/jb/" + p + "\n/var/jb/" + p + ".distrib\n:\n"; !strings.Contains(div, want) {
+			t.Fatalf("no diversion for %s in %q", p, div)
+		}
+	}
+	if got := read(t, filepath.Join(jb, "Applications/Sileo.app/giveMeRoot.distrib")); got != "stock" {
+		t.Fatalf("packaged giveMeRoot moved aside as %q", got)
+	}
 	if l, _ := os.Readlink(filepath.Join(jb, "Library/MobileSubstrate/DynamicLibraries")); l != "/var/jb/usr/lib/TweakInject" {
 		t.Fatalf("DynamicLibraries -> %q", l)
 	}
@@ -199,6 +210,32 @@ func TestJBInstallAndRefresh(t *testing.T) {
 	again := read(t, filepath.Join(jb, "Library/dpkg/status"))
 	if strings.Count(again, "Package: firmware\n") != 1 {
 		t.Fatal("virtual package added twice")
+	}
+	if got := read(t, filepath.Join(jb, "Library/dpkg/diversions")); strings.Count(got, "/var/jb/usr/bin/uicache\n") != 1 {
+		t.Fatalf("diversion added twice: %q", got)
+	}
+}
+
+// A diversions file of the user's (no final newline) keeps its entries; ours follow.
+func TestJBDivertKeepsExisting(t *testing.T) {
+	jb := t.TempDir()
+	os.MkdirAll(filepath.Join(jb, "Library/dpkg"), 0o755)
+	os.MkdirAll(filepath.Join(jb, "usr/bin"), 0o755)
+	db := filepath.Join(jb, "Library/dpkg/diversions")
+	os.WriteFile(db, []byte("/var/jb/usr/bin/x\n/var/jb/usr/bin/x.real\npkg"), 0o644)
+	os.WriteFile(filepath.Join(jb, "usr/bin/uicache"), []byte("packaged"), 0o755)
+	w := map[string][]byte{filepath.Join(jb, "usr/bin/uicache"): []byte("ours")}
+	for i := 0; i < 2; i++ {
+		if err := jbDivert(jb, w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := "/var/jb/usr/bin/x\n/var/jb/usr/bin/x.real\npkg\n/var/jb/usr/bin/uicache\n/var/jb/usr/bin/uicache.distrib\n:\n"
+	if got := read(t, db); got != want {
+		t.Fatalf("diversions %q", got)
+	}
+	if read(t, filepath.Join(jb, "usr/bin/uicache.distrib")) != "packaged" {
+		t.Fatal("packaged uicache not moved aside")
 	}
 }
 
