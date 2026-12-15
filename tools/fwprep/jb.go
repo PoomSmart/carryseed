@@ -1,0 +1,727 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+// fwprep jb: the rootless packages (Sileo and the Procursus bootstrap) under the root's
+// /private/var/jb, which the Mac app's Settings turns on (docker/entrypoint.sh runs this at
+// every boot where it is on). The first time, it downloads the two upstream archives, checked
+// against fixed SHA-256 sums, and unpacks them; after that it only refreshes what Carryseed
+// manages there (the helpers Sileo calls, the dpkg database's virtual packages, the tweak
+// directories), so what the user removed stays removed.
+//
+//	fwprep jb -root DIR -cache DIR [-offline]
+//
+// The work is iDroid#2113's (scripts/build-sileo.sh and the app's SileoBootstrap.java), done
+// here at boot instead of at build time: the archives are not part of the app.
+package main
+
+import (
+	"archive/tar"
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/ulikunitz/xz"
+)
+
+// The upstream inputs, as iDroid#2113 pins them.
+var jbInputs = []struct{ name, url, sha256 string }{
+	{"bootstrap-iphoneos-arm64.tar.zst",
+		"https://apt.procurs.us/bootstraps/1900/bootstrap-iphoneos-arm64.tar.zst",
+		"8354c3aa1ecdad8ebc47d9a76dfca6f830a2b757278068bd33b98bf1d638a9cb"},
+	{"org.coolstar.sileo_2.5.1_iphoneos-arm64.deb",
+		"https://github.com/Sileo/Sileo/releases/download/2.5.1/org.coolstar.sileo_2.5.1_iphoneos-arm64.deb",
+		"8e3c90e5a7d32f4ca207a0ac30d3cfa8a13dca86a2b4e11cb3f9e5c68d7bc97a"},
+}
+
+func jbCmd(args []string) error {
+	fs := flag.NewFlagSet("jb", flag.ExitOnError)
+	root := fs.String("root", "", "the root ikernel boots")
+	cache := fs.String("cache", "", "where the downloaded archives are kept")
+	offline := fs.Bool("offline", false, "use only the archives already in -cache")
+	fs.Parse(args)
+	if *root == "" || *cache == "" {
+		return errors.New("jb: -root and -cache are required")
+	}
+	return jbInstallOrRefresh(*root, *cache, !*offline)
+}
+
+func jbDir(root string) string     { return filepath.Join(root, "private/var/jb") }
+func jbPending(root string) string { return filepath.Join(root, "private/var/.sileo-installing") }
+
+// Installed: the dpkg database is there and no first unpacking was cut short.
+func jbInstalled(root string) bool {
+	if _, err := os.Lstat(jbPending(root)); err == nil {
+		return false
+	}
+	jb := jbDir(root)
+	return isFile(filepath.Join(jb, "Library/dpkg/status")) || isFile(filepath.Join(jb, ".installed_dopamine"))
+}
+
+func isFile(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.Mode().IsRegular()
+}
+
+func jbInstallOrRefresh(root, cache string, download bool) error {
+	jb := jbDir(root)
+	if !jbInstalled(root) {
+		fmt.Println("step packages")
+		files := make([]string, len(jbInputs))
+		for i, in := range jbInputs {
+			p := filepath.Join(cache, in.name)
+			if err := jbFetch(p, in.url, in.sha256, download); err != nil {
+				return err
+			}
+			files[i] = p
+		}
+		// The archive can bring dpkg's status long before its last entry: until the marker goes,
+		// a cut-short unpacking is done again at the next boot.
+		if err := os.MkdirAll(filepath.Dir(jbPending(root)), 0o755); err != nil {
+			return err
+		}
+		if err := os.WriteFile(jbPending(root), nil, 0o644); err != nil {
+			return err
+		}
+		if err := jbUnpack(jb, files[0], files[1]); err != nil {
+			return err
+		}
+		if err := jbRefresh(root, jb); err != nil {
+			return err
+		}
+		return os.Remove(jbPending(root))
+	}
+	return jbRefresh(root, jb)
+}
+
+// jbFetch makes sure path holds the file with that SHA-256, downloading it when allowed.
+func jbFetch(p, url, sum string, download bool) error {
+	if jbSum(p) == sum {
+		return nil
+	}
+	if !download {
+		return fmt.Errorf("jb: %s is missing or not the pinned file", p)
+	}
+	if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+		return err
+	}
+	fmt.Printf("step download %s\n", path.Base(url))
+	client := &http.Client{Timeout: 10 * time.Minute}
+	req, err := http.NewRequest("GET", url, nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("User-Agent", "Carryseed packages")
+	resp, err := client.Do(req)
+	if err != nil {
+		return fmt.Errorf("jb: download %s: %w", url, err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("jb: download %s: %s", url, resp.Status)
+	}
+	part := p + ".part"
+	out, err := os.Create(part)
+	if err != nil {
+		return err
+	}
+	h := sha256.New()
+	_, err = io.Copy(io.MultiWriter(out, h, &jbProgress{total: resp.ContentLength}), resp.Body)
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		os.Remove(part)
+		return fmt.Errorf("jb: download %s: %w", url, err)
+	}
+	if got := hex.EncodeToString(h.Sum(nil)); got != sum {
+		os.Remove(part)
+		return fmt.Errorf("jb: %s has SHA-256 %s, not the pinned %s", url, got, sum)
+	}
+	return os.Rename(part, p)
+}
+
+type jbProgress struct {
+	total, done, shown int64
+}
+
+func (w *jbProgress) Write(b []byte) (int, error) {
+	w.done += int64(len(b))
+	if w.done-w.shown >= 1<<20 || (w.total > 0 && w.done == w.total) {
+		fmt.Printf("progress %d %d\n", w.done, w.total)
+		w.shown = w.done
+	}
+	return len(b), nil
+}
+
+func jbSum(p string) string {
+	f, err := os.Open(p)
+	if err != nil {
+		return ""
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// jbUnpack puts the bootstrap and Sileo's package into jb, records Sileo in dpkg's database,
+// and adds what build-sileo.sh added: the default sources and the helpers' stand-ins.
+func jbUnpack(jb, bootstrap, sileoDeb string) error {
+	if err := os.MkdirAll(jb, 0o755); err != nil {
+		return err
+	}
+	zr, wait, err := jbZstd(bootstrap)
+	if err != nil {
+		return err
+	}
+	if _, err := jbExtract(zr, jb); err != nil {
+		zr.Close()
+		wait()
+		return fmt.Errorf("jb: bootstrap: %w", err)
+	}
+	zr.Close()
+	if err := wait(); err != nil {
+		return fmt.Errorf("jb: bootstrap: zstd: %w", err)
+	}
+
+	control, data, err := jbDebMembers(sileoDeb)
+	if err != nil {
+		return err
+	}
+	dr, err := jbDecompress(data.name, bytes.NewReader(data.body))
+	if err != nil {
+		return err
+	}
+	list, err := jbExtract(dr, jb)
+	if err != nil {
+		return fmt.Errorf("jb: Sileo: %w", err)
+	}
+	if !isDir(filepath.Join(jb, "Applications/Sileo.app")) {
+		return errors.New("jb: Sileo.app is missing after unpacking")
+	}
+	cr, err := jbDecompress(control.name, bytes.NewReader(control.body))
+	if err != nil {
+		return err
+	}
+	controlText, err := jbTarFile(cr, "control")
+	if err != nil {
+		return fmt.Errorf("jb: Sileo's control: %w", err)
+	}
+
+	dpkg := filepath.Join(jb, "Library/dpkg")
+	for _, d := range []string{"info", "updates", "triggers"} {
+		if err := os.MkdirAll(filepath.Join(dpkg, d), 0o755); err != nil {
+			return err
+		}
+	}
+	sort.Strings(list)
+	if err := os.WriteFile(filepath.Join(dpkg, "info/org.coolstar.sileo.list"),
+		[]byte(strings.Join(list, "\n")+"\n"), 0o644); err != nil {
+		return err
+	}
+	statusPath := filepath.Join(dpkg, "status")
+	status, _ := os.ReadFile(statusPath)
+	if !regexp.MustCompile(`(?m)^Package: org\.coolstar\.sileo$`).Match(status) {
+		var stanza strings.Builder
+		for _, line := range strings.Split(strings.TrimRight(controlText, "\n"), "\n") {
+			stanza.WriteString(line + "\n")
+			if strings.HasPrefix(line, "Package:") {
+				stanza.WriteString("Status: install ok installed\n")
+			}
+		}
+		status = append(jbEndStanza(status), []byte(stanza.String()+"\n")...)
+		if err := jbWriteAtomic(statusPath, status, 0o644); err != nil {
+			return err
+		}
+	}
+
+	sources := filepath.Join(jb, "etc/apt/sources.list.d")
+	if err := os.MkdirAll(sources, 0o755); err != nil {
+		return err
+	}
+	defaults := map[string]string{
+		"procursus.sources": "Types: deb\nURIs: https://apt.procurs.us/\nSuites: 1900\nComponents: main\n",
+		"sileo.sources": "Types: deb\nURIs: https://repo.chariz.com/\nSuites: ./\nComponents:\n\n" +
+			"Types: deb\nURIs: https://havoc.app/\nSuites: ./\nComponents:\n",
+	}
+	for name, text := range defaults {
+		p := filepath.Join(sources, name)
+		if _, err := os.Lstat(p); os.IsNotExist(err) {
+			if err := os.WriteFile(p, []byte(text), 0o644); err != nil {
+				return err
+			}
+		}
+	}
+
+	// Stand-ins for the helpers until idroid-pkgclient replaces them (jbRefresh): restarting
+	// SpringBoard or "rebooting" is ending the processes, since nothing else can restart them.
+	kill := "#!/var/jb/bin/sh\nexport PATH=\"/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH\"\n" +
+		"kill_proc() {\n  killall -9 \"$1\" 2>/dev/null || pkill -9 -x \"$1\" 2>/dev/null || true\n}\n"
+	scripts := map[string]string{
+		"usr/bin/sbreload":  kill + "kill_proc SpringBoard\nexit 0\n",
+		"usr/bin/ldrestart": kill + "kill_proc Preferences\nkill_proc SpringBoard\nkill_proc Sileo\nexit 0\n",
+		"sbin/reboot":       kill + "kill_proc Preferences\nkill_proc SpringBoard\nkill_proc Sileo\nexit 0\n",
+		"usr/bin/launchctl": "#!/var/jb/bin/sh\ncase \"${1:-}\" in\n  reboot) exec /var/jb/usr/bin/ldrestart ;;\n" +
+			"  kickstart|stop) printf '%s' \"$*\" | grep -qi SpringBoard && exec /var/jb/usr/bin/sbreload; exit 0 ;;\n" +
+			"  *) exit 0 ;;\nesac\n",
+	}
+	for rel, text := range scripts {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(jb, rel)), 0o755); err != nil {
+			return err
+		}
+		if err := jbWriteAtomic(filepath.Join(jb, rel), []byte(text), 0o755); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func isDir(p string) bool {
+	st, err := os.Stat(p)
+	return err == nil && st.IsDir()
+}
+
+// jbZstd decompresses a .zst file with the image's zstd (a plain .tar is read as it is).
+func jbZstd(p string) (io.ReadCloser, func() error, error) {
+	if strings.HasSuffix(p, ".tar") {
+		f, err := os.Open(p)
+		return f, func() error { return nil }, err
+	}
+	cmd := exec.Command("zstd", "-dc", "--", p)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.StdoutPipe()
+	if err != nil {
+		return nil, nil, err
+	}
+	if err := cmd.Start(); err != nil {
+		return nil, nil, fmt.Errorf("jb: zstd: %w", err)
+	}
+	return out, cmd.Wait, nil
+}
+
+func jbDecompress(name string, r io.Reader) (io.Reader, error) {
+	switch {
+	case strings.HasSuffix(name, ".xz"):
+		return xz.NewReader(bufio.NewReader(r))
+	case strings.HasSuffix(name, ".gz"):
+		return gzip.NewReader(r)
+	case strings.HasSuffix(name, ".tar"):
+		return r, nil
+	}
+	return nil, fmt.Errorf("jb: %s: compression not handled", name)
+}
+
+type jbMember struct {
+	name string
+	body []byte
+}
+
+// jbDebMembers reads a .deb's control and data archives (an ar archive).
+func jbDebMembers(p string) (control, data jbMember, err error) {
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		return
+	}
+	if !bytes.HasPrefix(raw, []byte("!<arch>\n")) {
+		err = fmt.Errorf("jb: %s is not a .deb", p)
+		return
+	}
+	for off := 8; off+60 <= len(raw); {
+		hdr := raw[off : off+60]
+		name := strings.TrimRight(strings.TrimSpace(string(hdr[0:16])), "/")
+		var size int
+		if _, err = fmt.Sscanf(strings.TrimSpace(string(hdr[48:58])), "%d", &size); err != nil {
+			return
+		}
+		off += 60
+		if size < 0 || off+size > len(raw) {
+			err = fmt.Errorf("jb: %s: a member runs past the end", p)
+			return
+		}
+		m := jbMember{name, raw[off : off+size]}
+		switch {
+		case strings.HasPrefix(name, "control.tar"):
+			control = m
+		case strings.HasPrefix(name, "data.tar"):
+			data = m
+		}
+		off += size + size%2
+	}
+	if control.name == "" || data.name == "" {
+		err = fmt.Errorf("jb: %s has no control or data archive", p)
+	}
+	return
+}
+
+func jbTarFile(r io.Reader, want string) (string, error) {
+	tr := tar.NewReader(r)
+	for {
+		h, err := tr.Next()
+		if err != nil {
+			return "", err
+		}
+		if strings.TrimPrefix(path.Clean(h.Name), "./") == want {
+			b, err := io.ReadAll(tr)
+			return string(b), err
+		}
+	}
+}
+
+// jbRel maps an archive's name to one under /var/jb: "" for an entry outside it (or jb itself).
+func jbRel(name string) string {
+	n := strings.TrimLeft(path.Clean("/"+name), "/")
+	for _, prefix := range []string{"private/var/jb/", "var/jb/"} {
+		if strings.HasPrefix(n, prefix) {
+			return strings.TrimPrefix(n, prefix)
+		}
+	}
+	return ""
+}
+
+// jbExtract unpacks the entries under var/jb into jb (owners are not kept: they are root's,
+// or mobile's under /var/jb/var/mobile, as ikernel says by default). It returns the guest
+// paths of the files and links, for dpkg's list.
+func jbExtract(r io.Reader, jb string) ([]string, error) {
+	tr := tar.NewReader(r)
+	var list []string
+	type dirMode struct {
+		path string
+		mode os.FileMode
+	}
+	var dirs []dirMode
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+		rel := jbRel(h.Name)
+		if rel == "" || strings.Contains("/"+rel+"/", "/../") {
+			continue
+		}
+		dst := filepath.Join(jb, filepath.FromSlash(rel))
+		mode := os.FileMode(h.Mode & 0o777)
+		switch h.Typeflag {
+		case tar.TypeDir:
+			if err := os.MkdirAll(dst, 0o755); err != nil {
+				return nil, err
+			}
+			dirs = append(dirs, dirMode{dst, mode | 0o700})
+			list = append(list, "/var/jb/"+rel)
+			continue
+		case tar.TypeReg, tar.TypeRegA:
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return nil, err
+			}
+			if err := jbWriteFrom(dst, tr, mode|0o600); err != nil {
+				return nil, err
+			}
+		case tar.TypeSymlink:
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return nil, err
+			}
+			os.RemoveAll(dst)
+			if err := os.Symlink(h.Linkname, dst); err != nil {
+				return nil, err
+			}
+		case tar.TypeLink:
+			target := jbRel(h.Linkname)
+			if target == "" {
+				continue
+			}
+			if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
+				return nil, err
+			}
+			os.Remove(dst)
+			src := filepath.Join(jb, filepath.FromSlash(target))
+			if err := os.Link(src, dst); err != nil {
+				f, oerr := os.Open(src)
+				if oerr != nil {
+					return nil, err
+				}
+				err = jbWriteFrom(dst, f, mode|0o600)
+				f.Close()
+				if err != nil {
+					return nil, err
+				}
+			}
+		default:
+			continue
+		}
+		list = append(list, "/var/jb/"+rel)
+	}
+	for i := len(dirs) - 1; i >= 0; i-- {
+		if err := os.Chmod(dirs[i].path, dirs[i].mode); err != nil {
+			return nil, err
+		}
+	}
+	return list, nil
+}
+
+func jbWriteFrom(dst string, r io.Reader, mode os.FileMode) error {
+	os.Remove(dst)
+	f, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_EXCL, mode)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(f, r); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Chmod(mode); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
+}
+
+func jbWriteAtomic(p string, b []byte, mode os.FileMode) error {
+	tmp := p + ".new"
+	if err := os.WriteFile(tmp, b, mode); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, mode); err != nil {
+		return err
+	}
+	if st, err := os.Lstat(p); err == nil && st.IsDir() {
+		return fmt.Errorf("jb: %s is a directory", p)
+	}
+	return os.Rename(tmp, p)
+}
+
+// jbEndStanza makes sure dpkg's status ends with a blank line before another stanza.
+func jbEndStanza(status []byte) []byte {
+	if len(status) == 0 {
+		return status
+	}
+	if !bytes.HasSuffix(status, []byte("\n")) {
+		status = append(status, '\n')
+	}
+	if !bytes.HasSuffix(status, []byte("\n\n")) {
+		status = append(status, '\n')
+	}
+	return status
+}
+
+// jbRefresh is what every boot with the packages on does (SileoBootstrap.refreshManagedRuntime):
+// apt's and dpkg's directories, the virtual packages, the tweak directories, and the helpers
+// Sileo runs, which become idroid-pkgclient (it asks idroid-installd's package service).
+func jbRefresh(root, jb string) error {
+	if !isDir(jb) {
+		return nil
+	}
+	for _, rel := range []string{"var/lib/apt/lists/partial", "var/cache/apt/archives/partial", "var/log/apt",
+		"Library/dpkg/info", "Library/dpkg/updates", "Library/dpkg/triggers"} {
+		if err := os.MkdirAll(filepath.Join(jb, rel), 0o755); err != nil {
+			return err
+		}
+	}
+	for _, rel := range []string{"var/lib/apt", "var/lib/apt/lists", "var/lib/apt/lists/partial", "var/cache/apt",
+		"var/cache/apt/archives", "var/cache/apt/archives/partial", "var/log/apt", "Library/dpkg",
+		"Library/dpkg/info", "Library/dpkg/updates", "Library/dpkg/triggers"} {
+		os.Chmod(filepath.Join(jb, rel), 0o755)
+	}
+	for _, rel := range []string{"var/lib/apt/sileolists/partial", "tmp"} {
+		if err := os.MkdirAll(filepath.Join(jb, rel), 0o777); err != nil {
+			return err
+		}
+	}
+	for _, rel := range []string{"var/lib/apt/sileolists", "var/lib/apt/sileolists/partial", "tmp"} {
+		os.Chmod(filepath.Join(jb, rel), 0o777)
+	}
+	marker := filepath.Join(jb, ".installed_dopamine")
+	if _, err := os.Lstat(marker); os.IsNotExist(err) {
+		if err := os.WriteFile(marker, nil, 0o644); err != nil {
+			return err
+		}
+	}
+	if err := jbVirtualPackages(filepath.Join(jb, "Library/dpkg/status")); err != nil {
+		return err
+	}
+	if err := jbTweakLayout(jb); err != nil {
+		return err
+	}
+
+	usrBin, sbin := filepath.Join(jb, "usr/bin"), filepath.Join(jb, "sbin")
+	for _, d := range []string{usrBin, sbin} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			return err
+		}
+	}
+	uicache := "#!/var/jb/bin/sh\n" +
+		"if [ -p /private/var/mobile/Media/iDroidInbox/.wake ]; then\n" +
+		"  printf '1' > /private/var/mobile/Media/iDroidInbox/.wake 2>/dev/null || true\n" +
+		"fi\nexit 0\n"
+	if err := jbWrapper(filepath.Join(usrBin, "uicache"), []byte(uicache)); err != nil {
+		return err
+	}
+	if client, err := os.ReadFile(filepath.Join(root, "usr/libexec/idroid-pkgclient")); err == nil {
+		targets := []string{filepath.Join(usrBin, "sbreload"), filepath.Join(usrBin, "ldrestart"),
+			filepath.Join(sbin, "reboot"), filepath.Join(usrBin, "launchctl")}
+		if isDir(filepath.Join(jb, "Applications/Sileo.app")) {
+			targets = append(targets, filepath.Join(jb, "Applications/Sileo.app/giveMeRoot"))
+		}
+		for _, t := range targets {
+			if err := jbWrapper(t, client); err != nil {
+				return err
+			}
+		}
+	}
+	// Maintainer scripts name /bin/sh, which iOS does not have.
+	if _, err := os.Lstat(filepath.Join(jb, "bin/sh")); err == nil {
+		binSh := filepath.Join(root, "bin/sh")
+		if _, err := os.Lstat(binSh); os.IsNotExist(err) {
+			if err := os.MkdirAll(filepath.Dir(binSh), 0o755); err != nil {
+				return err
+			}
+			if err := os.Symlink("/var/jb/bin/sh", binSh); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func jbWrapper(p string, b []byte) error {
+	if !isDir(filepath.Dir(p)) {
+		return nil
+	}
+	if st, err := os.Lstat(p); err == nil && st.Mode().IsRegular() {
+		if cur, err := os.ReadFile(p); err == nil && bytes.Equal(cur, b) {
+			return os.Chmod(p, 0o755)
+		}
+	}
+	tmp := p + ".new"
+	if err := os.WriteFile(tmp, b, 0o755); err != nil {
+		return err
+	}
+	if err := os.Chmod(tmp, 0o755); err != nil {
+		return err
+	}
+	os.Remove(p)
+	return os.Rename(tmp, p)
+}
+
+var jbVirtual = [][3]string{
+	{"firmware", "27.2.1", "Virtual iOS firmware version package"},
+	{"cy+os.ios", "27.2.1", "Virtual iOS operating system package"},
+	{"cy+cpu.arm64", "0", "Virtual arm64 CPU architecture package"},
+	{"org.swift.libswift", "5.0", "Virtual Swift runtime package"},
+	{"libkrw0-plugin", "1.0", "Virtual libkrw plugin placeholder"},
+}
+
+var jbLaunchctlVersion = regexp.MustCompile(`(?m)(^Package: launchctl\n(?:[^\n]+\n)*?^Version: )[^\n]+`)
+
+// jbVirtualPackages separates stanzas, adds the packages iOS itself stands for, and holds
+// launchctl (its stand-in is ours).
+func jbVirtualPackages(statusPath string) error {
+	raw, err := os.ReadFile(statusPath)
+	if os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	lines := strings.Split(string(raw), "\n")
+	var b strings.Builder
+	prev := ""
+	for i, line := range lines {
+		if i > 0 && strings.HasPrefix(line, "Package: ") && prev != "" {
+			b.WriteString("\n")
+		}
+		if i > 0 {
+			b.WriteString("\n")
+		}
+		b.WriteString(line)
+		prev = line
+	}
+	txt := b.String()
+	var add strings.Builder
+	for _, p := range jbVirtual {
+		header := "Package: " + p[0] + "\n"
+		if !strings.HasPrefix(txt, header) && !strings.Contains(txt, "\n"+header) {
+			fmt.Fprintf(&add, "\nPackage: %s\nStatus: install ok installed\nPriority: required\nSection: System\n"+
+				"Maintainer: Carryseed\nArchitecture: iphoneos-arm64\nVersion: %s\nDescription: %s\n", p[0], p[1], p[2])
+		}
+	}
+	// dpkg warns about a package with no list of files: these have none.
+	info := filepath.Join(filepath.Dir(statusPath), "info")
+	if isDir(info) {
+		for _, p := range jbVirtual {
+			list := filepath.Join(info, p[0]+".list")
+			if _, err := os.Lstat(list); os.IsNotExist(err) {
+				if err := os.WriteFile(list, nil, 0o644); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	updated := strings.Replace(txt, "Package: launchctl\nStatus: install ok installed\n",
+		"Package: launchctl\nStatus: hold ok installed\n", 1)
+	updated = jbLaunchctlVersion.ReplaceAllString(updated, "${1}99:1.2.0-idroid")
+	if add.Len() > 0 {
+		if updated != "" && !strings.HasSuffix(updated, "\n") {
+			updated += "\n"
+		}
+		updated += add.String()
+	}
+	if updated == string(raw) {
+		return nil
+	}
+	return jbWriteAtomic(statusPath, []byte(updated), 0o644)
+}
+
+// jbTweakLayout makes usr/lib/TweakInject the directory and Library/MobileSubstrate/
+// DynamicLibraries a link to it, as ElleKit expects; safe to do again after an interruption.
+func jbTweakLayout(jb string) error {
+	ti := filepath.Join(jb, "usr/lib/TweakInject")
+	dyn := filepath.Join(jb, "Library/MobileSubstrate/DynamicLibraries")
+	if st, err := os.Lstat(ti); err == nil && st.Mode()&os.ModeSymlink != 0 {
+		target, _ := os.Readlink(ti)
+		if !strings.Contains(target, "DynamicLibraries") {
+			return nil
+		}
+		if err := os.Remove(ti); err != nil {
+			return err
+		}
+	}
+	st, err := os.Lstat(dyn)
+	if err != nil || st.Mode()&os.ModeSymlink != 0 || !st.IsDir() {
+		return nil
+	}
+	if err := os.MkdirAll(ti, 0o755); err != nil {
+		return err
+	}
+	entries, err := os.ReadDir(dyn)
+	if err != nil {
+		return err
+	}
+	for _, e := range entries {
+		dst := filepath.Join(ti, e.Name())
+		os.RemoveAll(dst)
+		if err := os.Rename(filepath.Join(dyn, e.Name()), dst); err != nil {
+			return err
+		}
+	}
+	if err := os.Remove(dyn); err != nil {
+		return err
+	}
+	return os.Symlink("/var/jb/usr/lib/TweakInject", dyn)
+}

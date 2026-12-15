@@ -262,6 +262,25 @@ KEY_CODES = {
 }
 
 
+def packages_state(data=None):
+    """What iOS was started with in Settings > Packages (docker/entrypoint.sh), and ikernel's
+    safe mode notice, if SpringBoard is running without tweaks."""
+    data = Path(data or os.environ.get("IDROID_DATA", "/data"))
+    try:
+        state = json.loads((data / "packages.json").read_text())
+    except (OSError, ValueError):
+        state = {}
+    try:
+        safe = (data / "root/private/var/idroid/safe-mode.txt").read_text(errors="replace")[:1024]
+    except OSError:
+        safe = None
+    return {
+        "sileo": bool(state.get("sileo")),
+        "tweaks": bool(state.get("tweaks")),
+        "error": state.get("error") or None,
+        "safeMode": safe,
+    }
+
 def recv_exact(sock: socket.socket, n: int) -> bytes:
     buf = bytearray()
     while len(buf) < n:
@@ -985,6 +1004,8 @@ def make_handler(bridge: PanelBridge, battery: Battery, location: "Location" = N
                 self._json({"apps": installed_apps()})
             elif self.path == "/api/battery":
                 self._json(battery.snapshot())
+            elif self.path == "/api/packages":
+                self._json(packages_state())
             elif self.path == "/api/setup":
                 path = Path(os.environ.get("IDROID_SETUP_STATUS", "/data/setup.json"))
                 try:

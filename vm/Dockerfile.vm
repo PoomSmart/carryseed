@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 FROM carryseed-guest
 RUN apt-get update -qq && apt-get install -y --no-install-recommends \
-      busybox procps diffutils socat e2fsprogs iproute2 util-linux mount \
+      busybox procps diffutils socat e2fsprogs iproute2 util-linux mount zstd \
     && rm -rf /var/lib/apt/lists/* \
     && busybox --list | grep -qx udhcpc \
     && busybox --list | grep -qx poweroff \

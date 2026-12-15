@@ -172,6 +172,17 @@ final class GuestVM: NSObject {
     private(set) var cpu = 0
     private(set) var memory = 0
 
+    // Settings > Packages: Sileo (the rootless packages under /var/jb), and tweaks injected
+    // with it. Off by default; read at every start (docker/entrypoint.sh, krun-vm's
+    // CARRYSEED_PACKAGES).
+    nonisolated static let sileoKey = "packagesSileo"
+    nonisolated static let tweaksKey = "packagesTweaks"
+    nonisolated static var packages: String? {
+        let defaults = UserDefaults.standard
+        guard defaults.bool(forKey: sileoKey) else { return nil }
+        return defaults.bool(forKey: tweaksKey) ? "sileo,tweaks" : "sileo"
+    }
+
     static func setting(_ key: String, _ fallback: Int, _ range: ClosedRange<Int>) -> Int {
         let value = UserDefaults.standard.integer(forKey: key)
         return min(range.upperBound, max(range.lowerBound, value == 0 ? fallback : value))
@@ -299,6 +310,8 @@ private final class GPUBoot {
             // The screen straight from gpu-host's layer into the window (main.swift's HostDisplay).
             env["CARRYSEED_DISPLAY"] = "\(sockets)/display.sock"
             env["CARRYSEED_MODE"] = "1170x2532"
+            // (Set already: a test's choice, which leaves Settings' as they are.)
+            if env["CARRYSEED_PACKAGES"] == nil { env["CARRYSEED_PACKAGES"] = GuestVM.packages }
             vm.environment = env
             vm.executableURL = bin.appendingPathComponent("krun-vm")
             // Two 1 GiB huge pages (the GPU region, the surface RAM) come out of the guest's RAM.

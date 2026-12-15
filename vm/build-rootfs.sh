@@ -13,6 +13,7 @@ require_helper dns idroid-dns
 require_helper audio iDroidAudio.driver/iDroidAudio
 require_helper audio iDroidAudio.driver/Info.plist
 require_helper installer idroid-installd
+require_helper installer idroid-pkgclient
 require_helper camera ISP.mediacapture camera
 require_helper gpu reims-graphics.bundle/reims-graphics gpu/bundle
 # The Metal driver for iOS (scripts/build-gpu.sh bundle) and its projects' licenses.
@@ -46,6 +47,7 @@ install -D /camera/ISP.mediacapture "$guest/ISP.mediacapture"
 cp -R /gpu "$guest/gpu"
 install -D /dns/idroid-dns "$guest/idroid-dns"
 install -D /installer/idroid-installd "$guest/idroid-installd"
+install -D /installer/idroid-pkgclient "$guest/idroid-pkgclient"
 for file in iDroidAudio Info.plist; do
     install -D -m 644 "/audio/iDroidAudio.driver/$file" "$guest/iDroidAudio.driver/$file"
 done

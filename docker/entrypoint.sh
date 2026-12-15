@@ -80,6 +80,12 @@ if [ -f /opt/idroid/guest/idroid-installd ]; then
   chmod 755 "$ROOT_DIR/usr/libexec/idroid-installd"
 fi
 
+if [ -f /opt/idroid/guest/idroid-pkgclient ]; then
+  mkdir -p "$ROOT_DIR/usr/libexec"
+  cp -f /opt/idroid/guest/idroid-pkgclient "$ROOT_DIR/usr/libexec/idroid-pkgclient"
+  chmod 755 "$ROOT_DIR/usr/libexec/idroid-pkgclient"
+fi
+
 if [ -f /opt/idroid/guest/iDroidAudio.driver/iDroidAudio ] && [ -f /opt/idroid/guest/iDroidAudio.driver/Info.plist ]; then
   HAL_DIR="$ROOT_DIR/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
   mkdir -p "$HAL_DIR"
@@ -151,6 +157,36 @@ fi
 # iOS's volume, for the Mac app: ikernel's volume link (beside the root) on TCP 27045.
 python3 -I /opt/idroid/docker/volume-relay.py "$DATA/volume.sock" 27045 &
 
+# The rootless packages (Sileo, and tweaks injected into SpringBoard and apps), as the Mac app's
+# Settings has them (IDROID_PACKAGES, vm/init): the first boot with them on downloads the
+# Procursus bootstrap and Sileo (fwprep jb, pinned SHA-256s) into /var/jb, later ones only
+# refresh what Carryseed manages there. Off, /var/jb stays as it is and nothing reaches it.
+# What happened goes to $DATA/packages.json for the Mac app (GET /api/packages). Safe mode
+# (ikernel, after SpringBoard crashed twice with tweaks) ends with this boot, so its notice of
+# the boot before goes too.
+rm -f "$ROOT_DIR/private/var/idroid/safe-mode.txt"
+PACKAGE_ARGS=()
+packages_status() {
+  python3 -c 'import json, sys; json.dump(dict(sileo=sys.argv[1] == "1", tweaks=sys.argv[2] == "1", error=sys.argv[3] or None), open(sys.argv[4] + ".new", "w"))' \
+    "$1" "$2" "$3" "$DATA/packages.json" && mv "$DATA/packages.json.new" "$DATA/packages.json"
+}
+case ",${IDROID_PACKAGES:-}," in
+*,sileo,*)
+  setup_stage packages
+  if JB_ERROR="$(fwprep jb -root "$ROOT_DIR" -cache "$DATA/cache/packages" 2>&1 >/dev/null)"; then
+    PACKAGE_ARGS=(--sileo)
+    case ",$IDROID_PACKAGES," in *,tweaks,*) PACKAGE_ARGS+=(--tweaks) ;; esac
+    packages_status 1 "$([ "${#PACKAGE_ARGS[@]}" = 2 ] && echo 1 || echo 0)" ""
+  else
+    echo "fwprep jb failed; booting without packages: $JB_ERROR" >&2
+    packages_status 0 0 "$JB_ERROR"
+  fi
+  ;;
+*)
+  packages_status 0 0 ""
+  ;;
+esac
+
 KERNEL_ARGS=(--root "$ROOT_DIR" --panel-port "$PANEL_PORT" --refresh "$REFRESH")
 # Core Animation's asynchronous layer path races the CPU renderer and SpringBoard
 # restarts now and then; the Android app passes the same (app/.../Kernel.java).
@@ -166,4 +202,4 @@ if [ "$#" -gt 0 ]; then
 fi
 
 # shellcheck disable=SC2086
-exec ikernel "${KERNEL_ARGS[@]}" "${BOOT_ARGS[@]}" ${IDROID_ARGS:-} /sbin/launchd
+exec ikernel "${KERNEL_ARGS[@]}" "${BOOT_ARGS[@]}" "${PACKAGE_ARGS[@]}" ${IDROID_ARGS:-} /sbin/launchd

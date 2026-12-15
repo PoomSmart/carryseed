@@ -16,6 +16,7 @@
 //	fwprep locale -root DIR [-locale L ...]                  Android's language, region,
 //	                                                         clock format, appearance (locale.go)
 //	fwprep drawing -root DIR -accelerated=false|true         WebKit drawing (drawing.go)
+//	fwprep jb -root DIR -cache DIR [-offline]                 the rootless packages (jb.go)
 //	fwprep ls IMAGE.aea [PATH], extract, decrypt              looking into the images
 //
 // Progress goes to stdout, one line at a time, for the app to show:
@@ -57,6 +58,8 @@ func main() {
 		err = localeCmd(os.Args[2:])
 	case "drawing":
 		err = drawingCmd(os.Args[2:])
+	case "jb":
+		err = jbCmd(os.Args[2:])
 	default:
 		usage()
 	}
@@ -79,6 +82,7 @@ func usage() {
        fwprep data -root DIR -ikernel PATH [-lockscreen]
        fwprep job -root DIR
        fwprep locale -root DIR [-locale L] [-languages A,B] [-hour24 yes|no] [-dark yes|no]
-       fwprep drawing -root DIR -accelerated=false|true`)
+       fwprep drawing -root DIR -accelerated=false|true
+       fwprep jb -root DIR -cache DIR [-offline]`)
 	os.Exit(2)
 }

@@ -227,12 +227,17 @@ int main(int argc, char** argv) {
   // ("--log,missing"), which vm/init hands to ikernel as carryseed.args=.
   char cmdline[1024];
   const char* extra = getenv("CARRYSEED_KERNEL_ARGS");
+  // CARRYSEED_PACKAGES: "sileo" or "sileo,tweaks", the Settings switches for the rootless
+  // packages (docker/entrypoint.sh), as carryseed.packages=.
+  const char* packages = getenv("CARRYSEED_PACKAGES");
+  if (packages && strspn(packages, "abcdefghijklmnopqrstuvwxyz,") != strlen(packages)) packages = NULL;
   const char* shell_env = getenv("CARRYSEED_DEBUG_SHELL");
   const bool debug_shell = shell_env && !strcmp(shell_env, "1");
   int cl = snprintf(cmdline, sizeof cmdline,
                     "console=hvc0 root=/dev/vda ro rootfstype=ext4 init=/sbin/carryseed-init quiet "
-                    "hugepagesz=1G hugepages=2 carryseed.gpu=vsock:2:5555%s%s%s",
+                    "hugepagesz=1G hugepages=2 carryseed.gpu=vsock:2:5555%s%s%s%s%s",
                     extra && *extra ? " carryseed.args=" : "", extra && *extra ? extra : "",
+                    packages && *packages ? " carryseed.packages=" : "", packages && *packages ? packages : "",
                     debug_shell ? " carryseed.shell=1" : "");
   if (cl < 0 || (size_t)cl >= sizeof cmdline || (extra && strpbrk(extra, " \t\n"))) {
     fprintf(stderr, "krun-vm: CARRYSEED_KERNEL_ARGS must be short and have no spaces (commas between)\n");

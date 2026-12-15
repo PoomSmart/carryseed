@@ -56,6 +56,11 @@ Also known:
 - No Apple Account sign-in: App Store purchases, iCloud, FaceTime and iMessage do not work.
 - Encrypted App Store apps do not run; install unencrypted `.ipa` files. Since 0.2.9 Carryseed
   says so and does not install them.
+- Sileo and tweaks (Settings > Packages, since 0.4): Sileo's repository list can show 0 packages
+  for a repository whose packages are still listed and install. Upgrading `uikittools` replaces
+  Carryseed's `uicache` with Procursus's until iOS restarts, so the icon of an app a package
+  installs meanwhile may wait for the restart. NewTerm has not been checked; in iDroid#2113 it
+  stopped with `Exec format error`.
 
 The rest of this file is iDroid's, about its Android app.
 

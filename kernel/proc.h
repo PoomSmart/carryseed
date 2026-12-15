@@ -32,6 +32,9 @@ bool event_state(int32_t pid, uint32_t* execs, uint32_t* forks, bool* exited, in
 
 // The guest process is ending (exit or a fatal signal): release its kernel objects.
 void on_exit(int status);
+// Records a suspected culprit tweak .dylib from a SpringBoard crash backtrace (or loaded list)
+// so the safe-mode notice can report which tweak to remove in Sileo.
+void note_tweak_culprit(const char* dylib_name, bool from_backtrace);
 
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a);
 trap::Sys execve(trap::Ctx& c, const uint64_t* a);
@@ -125,6 +128,8 @@ bool assumed_identity();
 // (debugging: OS_ACTIVITY_DT_MODE=1 sends os_log to stderr, which the trap log shows).
 extern const char* g_guest_env[16];
 extern int g_nguest_env;
+extern bool g_sileo_enabled;  // --sileo: the packages (/var/jb) are on this boot
+extern bool g_tweaks_enabled;  // --tweaks (with --sileo): managed tweak injection
 // --refresh HZ, as the variable Core Animation reads its display's beat from (null: none):
 // added to the environment of every program.
 extern const char* g_panel_env;
@@ -143,6 +148,8 @@ int32_t asid_of_pid(int32_t pid);
 // Whether a sandbox profile has been applied to a process (at spawn, or by itself).
 void set_sandboxed();
 bool sandboxed(int32_t pid);
+// Whether the managed opt-in ElleKit tweak injector was applied to this process by ikernel.
+bool tweak_injected(int32_t pid);
 // The sandbox data container path of a process (empty if uncontainerized).
 void set_container(int32_t pid, const char* path);
 bool container_of_pid(int32_t pid, char* out, size_t cap);

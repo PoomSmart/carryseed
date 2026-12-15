@@ -92,6 +92,27 @@ The new icon appears on the Home Screen when installation finishes. The **Apps**
 apps you installed: open one, or uninstall it (the app and its data are removed). `guest/hello` is a minimal
 sample app (`scripts/build-hello.sh` builds `build/hello/CarryseedHello.ipa`).
 
+## Packages and tweaks (Sileo)
+
+Settings > Packages has two switches, both off by default. Each asks before it turns on, and a
+change applies when iOS restarts (the tab offers Restart iOS).
+
+- **Sileo** installs the [Sileo](https://getsileo.app/) package manager and the rootless
+  [Procursus](https://github.com/ProcursusTeam/Procursus) packages in `/var/jb`. The first start with it on downloads
+  the Procursus bootstrap and Sileo (about 24 MB) from their projects; each file is checked against a
+  fixed SHA-256. Sileo starts with the Procursus, Chariz and Havoc repositories; add others in
+  Sileo's Sources. Sileo installs, upgrades and removes packages as on a phone, and its Reboot
+  Device restarts SpringBoard and the apps, not Linux.
+- **Tweaks** loads the tweaks you install (with ElleKit, from its repository `https://ellekit.space/`)
+  into SpringBoard and the apps. Tweaks are other people's code: if SpringBoard crashes twice in a
+  minute with them, iOS goes on without tweaks until it restarts, and Carryseed says which tweak it
+  suspects. Remove or update that tweak in Sileo, then restart iOS.
+
+Turning a switch off keeps what is installed: Sileo's packages stay in `/var/jb`, and turning it
+on again finds them as you left them (a package you removed stays removed). Nothing here unlocks
+anything: Carryseed's kernel is its own, so there is no jailbreak, and no feature hides tweaks from
+apps that look for them.
+
 ## Stop, restart, start over
 
 Quit Carryseed to shut down Linux. Open it again to resume using your iOS data.

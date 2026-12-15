@@ -436,44 +436,31 @@ M1–M4 的成果：Mac 上以 CPU 渲染运行，原生窗口、触控、键盘
 - [x] Safari 网页里播放视频几秒后 backboardd 自己 abort、主屏幕重启（0.3.1）：Core Animation 在 IOKit 里找到为 cameracaptured 放的设备缩放器（AppleM2ScalerCSCDriver），把缩放的视频帧交给它，打不开就 abort。ikernel 现在只让被告知是真机的程序（cameracaptured）看到它。
 - 不走 Apple 的 ParavirtualizedGraphics：它要求客体里有 Apple 的半虚拟化 GPU 驱动，我们的 iOS 固件没有；从别的固件移植这个驱动、逆向两头的私有协议，都不符合 0.3 节的规则。
 
-### 0.4 插件加载（学习用途，roothide 方式）
+### 0.4 Sileo 包管理与插件注入（rootless，照 iDroid#2113）
 
-原定 0.2.0，2026-12-14 定为 0.5，12-15 改为 0.4：它复用 0.2.x 加固过的安装通道和 `idroid-installd`。2026-12-14 定为照 [roothide](https://github.com/roothide/Developer) 的方式做，不用 `/var/jb`。
+2026-12-15 定：照上游 [tiann/iDroid#2113](https://github.com/tiann/iDroid/pull/2113)（#1381 的后续，未合并）的 rootless 方式做，包管理和插件注入都在 0.4，原定的 roothide 方式往后放。两个开关，都默认关闭：先开 Sileo（包管理），再单独开插件注入；安全启动时都跳过。关掉开关下次冷启动生效，已装的包和图标保留。
 
-这里不需要越狱：内核是自己的，没有要攻破的东西。真机上的 roothide（Dopamine-roothide、Bootstrap）要靠漏洞或 TrollStore、launchd 注入才能运行，这些我们都不需要也不搬；只取它的目录布局、路径约定和按 App 开启的做法。
+这里不需要越狱：内核是自己的，没有要攻破的东西；不搬真机越狱工具和漏洞利用。插件只在本环境内使用，不专门做对付 App 越狱检测（银行、游戏反作弊等）的功能。默认软件源只放开源源。
 
-roothide 与 rootless（#1381 的 `/var/jb`）的区别：
+我们与 Android 的不同：数据盘是 VM 里的 ext4，以 root 运行，没有 SELinux，所以 #2113 里绕过 SELinux 硬链接限制的 `copy_jb_link` 不需要；Android 的 Java 部分换成 fwprep（Go）和 Mac App（Swift）。
 
-- 越狱根目录（jbroot）不在固定的 `/var/jb`，而是一个随机命名的目录。
-- 依赖库经 `@loader_path/.jbroot/...` 符号链接来链接；代码用 libroothide 的 `jbroot()`、`rootfs()` 访问越狱文件。
-- bootstrap 的命令行工具以 jbroot 为根，原系统经 jbroot 里的 `rootfs` 链接访问。
-- 插件按 App 开启，没开启的 App 看到的是原厂系统。
+- [x] 内核（照搬 #2113）：`#!` 脚本执行（dpkg 维护脚本需要）、`LOCAL_PEERPID`（installd 核实调用者）、`set_guest_mode` 的权限位修正、`/var/jb/var/mobile` 归 mobile、`kern.idroid.packages`、`--sileo` 与 `--tweaks`、开启时 PATH 加上 `/var/jb`。连同 #2113 的测试：`pathtest`、`pkgspawntest`、`socktest`、`xattrtest` 通过；guest 的 `installtxn` 通过，`bootfixes` 里 #2113 加的两项通过（`multi-spawn` 一项要 `/usr/local/bin/hello`，VM 的根里没有，与此无关）。
+- [x] 另修：`utimes`/`futimes` 把 Darwin `timeval` 的 32 位 `tv_usec` 当 64 位读，填充里的垃圾让 Linux 报 EINVAL，dpkg 解包时 "error setting timestamps"。现按 32 位读，超范围的微秒按 XNU 进位；新 ABI 测试 `tests/abi/utimes.c`，ikernel 与 Mac 的 XNU 记录一致。
+- [x] bootstrap：`fwprep jb`（Go，取代 #2113 的 `SileoBootstrap.java`，`jb_test.go`）。Procursus rootless bootstrap 1900 与 Sileo 2.5.1 在第一次开着开关启动时下载到数据盘（`/data/cache/packages`），按 #2113 固定 SHA-256，不随 App 分发；只在第一次解压（中断可续），之后只刷新我们管理的替身（uicache、sbreload、launchctl、ldrestart、reboot、giveMeRoot），用户删掉的包不恢复；补虚拟包（firmware、cy+os.ios 等，带空文件清单免得 dpkg 警告）。VM 镜像加了 `zstd`。
+- [x] guest：`idroid-installd` 的 `/var/jb` 同步（`jb_sync.h`）、`pkg_spawn.h`、`idroid-pkgclient`，进 rootfs，entrypoint 每次启动复制到 `/usr/libexec`。
+- [x] 插件注入：ikernel 给 SpringBoard 和 App 加 ElleKit / TweakInject 的 `DYLD_INSERT_LIBRARIES`（有插件 dylib 才加；`_SafeMode`、`.eksafemode` 时不加）；只对这些进程放宽 `csops` 报的签名状态。
+- [x] 安全模式：注入的 SpringBoard 连续崩两次，第三次不注入；从崩溃栈找出插件（测试 dylib 被准确认出），Mac App 在主窗口弹出表单（sheet，不阻塞与 VM 的连接），可直接重启 iOS。
+- [x] Mac App：Settings 新增 Packages 页，两个开关和确认框，默认关；开关经 krun-vm 的 `CARRYSEED_PACKAGES` → 内核命令行 `carryseed.packages=` → `vm/init` → entrypoint 给 ikernel 加参数，iOS 重启生效。`GET /api/packages` 报告实际状态、出错原因与安全模式。
+- [x] 许可证：Sileo、Procursus 与各包都在用户打开开关时从上游下载，二进制不进仓库也不进 App；默认源只有 Procursus、Chariz、Havoc（与 #2113 相同）。
+- [x] 验收（真正的 Carryseed.app，数据盘用 APFS 克隆）：Sileo 打开、Featured 加载；装 `tree`、`debianutils` 5.17→5.19 与 `uikittools` 升级、卸载 `tree`；加 ElleKit 源与 0xilis 源，装 ElleKit 1.2 与 Dotless，Sileo 的 Reboot Device 后主屏页点消失（SpringBoard 映射里有注入库），关掉注入冷启动后页点回来、映射里没有；故意崩溃的插件触发安全模式并点名；关掉 Sileo 冷启动，没有 `pkgd.sock`、dpkg status 的 SHA-256 不变、SpringBoard 不注入。
+- [x] 回归（开关默认关）：49 个系统 App 都打开、无崩溃；Reddit、Runestone、Obsidian、X 四个 IPA 装上并打开。NewTerm（#2113 里报 `Exec format error`）未查，列入 KNOWN-ISSUES。
 
-我们比真机多一层：ikernel 自己做路径解析（`kernel/path.cpp`），可以让 jbroot 只对开启了插件的进程可见，其他进程连这个目录都看不到，不必靠 hook 隐藏。
+### 之后（待定）：roothide 方式
 
-- [x] 验证原理（2026-12-13）：`ikernel` 已替 AMFI 回答 dyld"全部允许"（`kernel/bsd.cpp` 的 `__mac_syscall` AMFI 90），`--only Calculator --guest-env DYLD_INSERT_LIBRARIES=...` 把一个临时签名的测试库注入了系统计算器，构造函数成功执行。
-- [ ] arm64e：roothide 的包都是 arm64e。确认 libkrun 虚拟机里 PAuth 的状态（Docker 时没有暴露，`fwprep` 走 `-nopauth`），专门测一个 arm64e 插件能否加载。
-- [ ] jbroot：用户打开插件功能时才创建，随机命名；ikernel 只对开启插件的进程显示它（及 `.jbroot` 链接）。关掉后不留痕迹。
-- [ ] 运行库：libroothide（`jbroot()`、`rootfs()`）与 roothide 版 ElleKit（注入和 hook），在构建或首次打开时下载。
-- [ ] 注入：ikernel 按 App 标识符给开启的进程加载 ElleKit，再由它加载该 App 的插件；只对这些进程放宽 `csops` 报的签名状态，其他进程不变。
-- [ ] Mac App 里按 App 开关插件；默认全部关闭。
-- [ ] 安全模式：SpringBoard 带着插件连续崩溃时自动停用注入，并告诉用户是哪个插件（借鉴 #1381）。
-- [ ] 安装入口：`.deb`（roothide 包）或 dylib 拖进窗口安装，复用 0.2.x 的安装通道；装完不必重启 iOS。
-- [ ] 两三个教学示例，用 roothide 的 theos（`THEOS_PACKAGE_SCHEME=roothide`）或其 Xcode devkit 编写：改状态栏文字、拦截一个方法并打日志、给某个 App 加一个按钮。面向 iOS 15–17 的旧插件大多 hook 了 SpringBoard 内部类，在 iOS 27 上会失效，示例用我们自己写的。
-- [ ] 从 #1381 取与 `/var/jb` 无关的部分：内核的 `LOCAL_PEERPID`（installd 核实调用者）、安全模式的做法。
+原定 0.4（2026-12-14），12-15 改为 rootless 先做。roothide 的 jbroot 随机命名、只对开启插件的进程可见（ikernel 的路径解析可以直接做到），插件按 App 开启，没开启的 App 看到原厂系统。前提是确认 libkrun 里 arm64e 插件能加载（roothide 的包都是 arm64e）。
+
+- [x] 验证原理（2026-12-13）：`ikernel` 已替 AMFI 回答 dyld"全部允许"，`--only Calculator --guest-env DYLD_INSERT_LIBRARIES=...` 把一个临时签名的测试库注入了系统计算器，构造函数成功执行。
 - 许可证（2026-12-14 查）：libroothide、Bootstrap、Dopamine-roothide 是 MIT，roothide 的 ellekit 是 BSD 风格，都与 GPL-3.0 兼容；二进制不进仓库。
-- 参考：上游 [tiann/iDroid#1381](https://github.com/tiann/iDroid/pull/1381)（未合并）用 rootless 方式把整套越狱生态搬进 iDroid：Procursus rootless bootstrap（`/var/jb`，dpkg/apt）、Sileo、ElleKit 注入，Sileo 的特权操作经套接字交给 `idroid-installd` 代办（`LOCAL_PEERPID` 验证调用者），内核支持 `#!` 脚本，连续崩溃进安全模式。
-
-### 之后（待定）：包管理（roothide 生态）
-
-原定 0.3.0，现排在 0.4 之后。在 0.4 的 jbroot 与注入之上，装上 bootstrap 和包管理器，让 roothide 软件源里的包能直接安装。
-
-- [ ] bootstrap：Procursus 的 roothide 版（dpkg、apt 和常用命令行工具），装进 jbroot，构建或首次打开时下载。
-- [ ] 包管理器：Sileo 或 Zebra 的 roothide 版。先核对许可证：Sileo 的许可证需确认是否与 GPL-3.0 兼容，不兼容就只在运行时下载、不随包分发，或改用 Zebra。
-- [ ] 特权操作照 #1381 的模式：包管理器经套接字请 `idroid-installd` 代办，`LOCAL_PEERPID` 核实调用者，只允许白名单里的操作；App 的安装、卸载经 0.2.x 的原子安装。
-- [ ] 内核：`#!` 脚本执行（dpkg 的维护脚本需要）、jbroot 下的文件归属（参考 #1381 与它的后续修正）。
-- [ ] 许可证审查：Procursus 各包逐个核对；默认软件源只放开源源，不预置商业 tweak 源。
-- 边界：只在本环境内使用。jbroot 只对开启的进程可见，用途是隔离，让没开插件的 App 保持原厂环境；不专门做对付 App 越狱检测（银行、游戏反作弊等）的功能。不收录针对真机的漏洞利用；不搬运现成的越狱工具，除非其许可证与 GPL-3.0 兼容并注明来源。
 
 ### 贯穿各版本
 

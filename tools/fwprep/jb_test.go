@@ -1,0 +1,235 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+
+package main
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+type tarEntry struct {
+	name, body, link string
+	dir              bool
+	mode             int64
+}
+
+func makeTar(t *testing.T, entries []tarEntry) []byte {
+	t.Helper()
+	var b bytes.Buffer
+	tw := tar.NewWriter(&b)
+	for _, e := range entries {
+		h := &tar.Header{Name: e.name, Mode: e.mode}
+		switch {
+		case e.dir:
+			h.Typeflag = tar.TypeDir
+		case e.link != "":
+			h.Typeflag, h.Linkname = tar.TypeSymlink, e.link
+		default:
+			h.Typeflag, h.Size = tar.TypeReg, int64(len(e.body))
+		}
+		if h.Mode == 0 {
+			h.Mode = 0o755
+		}
+		if err := tw.WriteHeader(h); err != nil {
+			t.Fatal(err)
+		}
+		if h.Typeflag == tar.TypeReg {
+			tw.Write([]byte(e.body))
+		}
+	}
+	tw.Close()
+	return b.Bytes()
+}
+
+func gz(b []byte) []byte {
+	var out bytes.Buffer
+	w := gzip.NewWriter(&out)
+	w.Write(b)
+	w.Close()
+	return out.Bytes()
+}
+
+func makeDeb(control, data []byte) []byte {
+	var b bytes.Buffer
+	b.WriteString("!<arch>\n")
+	member := func(name string, body []byte) {
+		fmt.Fprintf(&b, "%-16s%-12s%-6s%-6s%-8s%-10d`\n", name, "0", "0", "0", "100644", len(body))
+		b.Write(body)
+		if len(body)%2 == 1 {
+			b.WriteByte('\n')
+		}
+	}
+	member("debian-binary", []byte("2.0\n"))
+	member("control.tar.gz", control)
+	member("data.tar.gz", data)
+	return b.Bytes()
+}
+
+func sum(b []byte) string {
+	h := sha256.Sum256(b)
+	return hex.EncodeToString(h[:])
+}
+
+// A fake bootstrap and Sileo package, with jbInputs pointing at them.
+func fakeInputs(t *testing.T, cache string) {
+	t.Helper()
+	boot := makeTar(t, []tarEntry{
+		{name: "./var/jb/", dir: true},
+		{name: "./var/jb/bin/", dir: true},
+		{name: "./var/jb/bin/sh", body: "sh"},
+		{name: "./var/jb/usr/bin/", dir: true},
+		{name: "./var/jb/usr/bin/dpkg", body: "dpkg"},
+		{name: "./var/jb/usr/bin/launchctl", body: "stock launchctl"},
+		{name: "./var/jb/Library/dpkg/", dir: true},
+		{name: "./var/jb/Library/dpkg/status", body: "Package: dpkg\nStatus: install ok installed\nVersion: 1\n" +
+			"Package: launchctl\nStatus: install ok installed\nVersion: 1.0\n", mode: 0o644},
+		{name: "./var/jb/Library/MobileSubstrate/DynamicLibraries/", dir: true},
+		{name: "./var/jb/Library/MobileSubstrate/DynamicLibraries/A.dylib", body: "tweak"},
+		{name: "./var/jb/../escape", body: "no"},
+		{name: "./etc/outside", body: "no"},
+		{name: "./var/jb/usr/bin/sh-link", link: "/var/jb/bin/sh"},
+	})
+	ctl := gz(makeTar(t, []tarEntry{{name: "./control", body: "Package: org.coolstar.sileo\nVersion: 2.5.1\n", mode: 0o644}}))
+	data := gz(makeTar(t, []tarEntry{
+		{name: "./var/jb/Applications/Sileo.app/", dir: true},
+		{name: "./var/jb/Applications/Sileo.app/Sileo", body: "sileo"},
+		{name: "./var/jb/Applications/Sileo.app/giveMeRoot", body: "stock"},
+	}))
+	deb := makeDeb(ctl, data)
+	os.MkdirAll(cache, 0o755)
+	os.WriteFile(filepath.Join(cache, "bootstrap.tar"), boot, 0o644)
+	os.WriteFile(filepath.Join(cache, "sileo.deb"), deb, 0o644)
+	saved := jbInputs
+	t.Cleanup(func() { jbInputs = saved })
+	jbInputs = []struct{ name, url, sha256 string }{
+		{"bootstrap.tar", "https://invalid/bootstrap.tar", sum(boot)},
+		{"sileo.deb", "https://invalid/sileo.deb", sum(deb)},
+	}
+}
+
+func read(t *testing.T, p string) string {
+	t.Helper()
+	b, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(b)
+}
+
+func TestJBInstallAndRefresh(t *testing.T) {
+	dir := t.TempDir()
+	root, cache := filepath.Join(dir, "root"), filepath.Join(dir, "cache")
+	fakeInputs(t, cache)
+	os.MkdirAll(filepath.Join(root, "usr/libexec"), 0o755)
+	os.WriteFile(filepath.Join(root, "usr/libexec/idroid-pkgclient"), []byte("CLIENT"), 0o755)
+
+	if err := jbInstallOrRefresh(root, cache, false); err != nil {
+		t.Fatal(err)
+	}
+	jb := jbDir(root)
+	if !jbInstalled(root) {
+		t.Fatal("not installed after the first run")
+	}
+	for _, p := range []string{"escape", "../escape"} {
+		if _, err := os.Lstat(filepath.Join(jb, p)); err == nil {
+			t.Fatalf("%s escaped", p)
+		}
+	}
+	if _, err := os.Lstat(filepath.Join(root, "etc/outside")); err == nil {
+		t.Fatal("an entry outside var/jb was unpacked")
+	}
+	status := read(t, filepath.Join(jb, "Library/dpkg/status"))
+	for _, want := range []string{"Package: org.coolstar.sileo\nStatus: install ok installed\n",
+		"Package: firmware\n", "Package: cy+os.ios\n", "Package: launchctl\nStatus: hold ok installed\n",
+		"Version: 99:1.2.0-idroid", "Version: 1\n\nPackage: launchctl"} {
+		if !strings.Contains(status, want) {
+			t.Fatalf("status lacks %q:\n%s", want, status)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(jb, "Library/dpkg/info/cy+os.ios.list")); err != nil {
+		t.Fatal("virtual package has no list:", err)
+	}
+	list := read(t, filepath.Join(jb, "Library/dpkg/info/org.coolstar.sileo.list"))
+	if !strings.Contains(list, "/var/jb/Applications/Sileo.app/Sileo\n") {
+		t.Fatalf("list: %s", list)
+	}
+	for _, p := range []string{"usr/bin/sbreload", "usr/bin/ldrestart", "sbin/reboot", "usr/bin/launchctl",
+		"Applications/Sileo.app/giveMeRoot"} {
+		if got := read(t, filepath.Join(jb, p)); got != "CLIENT" {
+			t.Fatalf("%s is %q, not the client", p, got)
+		}
+	}
+	if !strings.Contains(read(t, filepath.Join(jb, "usr/bin/uicache")), "iDroidInbox/.wake") {
+		t.Fatal("uicache stand-in missing")
+	}
+	if l, _ := os.Readlink(filepath.Join(jb, "Library/MobileSubstrate/DynamicLibraries")); l != "/var/jb/usr/lib/TweakInject" {
+		t.Fatalf("DynamicLibraries -> %q", l)
+	}
+	if read(t, filepath.Join(jb, "usr/lib/TweakInject/A.dylib")) != "tweak" {
+		t.Fatal("tweak not moved")
+	}
+	if l, _ := os.Readlink(filepath.Join(root, "bin/sh")); l != "/var/jb/bin/sh" {
+		t.Fatalf("/bin/sh -> %q", l)
+	}
+	if _, err := os.Stat(filepath.Join(jb, "etc/apt/sources.list.d/procursus.sources")); err != nil {
+		t.Fatal(err)
+	}
+
+	// What the user removed stays removed; a second run only refreshes.
+	os.RemoveAll(filepath.Join(jb, "Applications/Sileo.app"))
+	os.Remove(filepath.Join(jb, "usr/bin/dpkg"))
+	os.Remove(filepath.Join(cache, "bootstrap.tar"))
+	if err := jbInstallOrRefresh(root, cache, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(filepath.Join(jb, "Applications/Sileo.app")); err == nil {
+		t.Fatal("removed Sileo.app came back")
+	}
+	if _, err := os.Stat(filepath.Join(jb, "usr/bin/dpkg")); err == nil {
+		t.Fatal("removed file came back")
+	}
+	again := read(t, filepath.Join(jb, "Library/dpkg/status"))
+	if strings.Count(again, "Package: firmware\n") != 1 {
+		t.Fatal("virtual package added twice")
+	}
+}
+
+func TestJBInterruptedFirstInstallIsRedone(t *testing.T) {
+	dir := t.TempDir()
+	root, cache := filepath.Join(dir, "root"), filepath.Join(dir, "cache")
+	fakeInputs(t, cache)
+	jb := jbDir(root)
+	os.MkdirAll(filepath.Join(jb, "Library/dpkg"), 0o755)
+	os.WriteFile(filepath.Join(jb, "Library/dpkg/status"), []byte("Package: partial\n"), 0o644)
+	os.WriteFile(jbPending(root), nil, 0o644)
+	if jbInstalled(root) {
+		t.Fatal("a cut-short install counts as installed")
+	}
+	if err := jbInstallOrRefresh(root, cache, false); err != nil {
+		t.Fatal(err)
+	}
+	if !jbInstalled(root) || !isDir(filepath.Join(jb, "Applications/Sileo.app")) {
+		t.Fatal("not redone")
+	}
+}
+
+func TestJBRefusesWrongArchive(t *testing.T) {
+	dir := t.TempDir()
+	root, cache := filepath.Join(dir, "root"), filepath.Join(dir, "cache")
+	fakeInputs(t, cache)
+	os.WriteFile(filepath.Join(cache, "sileo.deb"), []byte("tampered"), 0o644)
+	if err := jbInstallOrRefresh(root, cache, false); err == nil {
+		t.Fatal("a file that is not the pinned one was used")
+	}
+	if _, err := os.Stat(jbDir(root)); err == nil {
+		t.Fatal("unpacked before every input was checked")
+	}
+}

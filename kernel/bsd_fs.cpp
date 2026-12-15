@@ -30,6 +30,7 @@
 #include "memobj.h"
 #include "path.h"
 #include "trap.h"
+#include "vm.h"
 #include "proc.h"
 #include "shm.h"
 #include "gen/trap_names.inc"
@@ -987,10 +988,22 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
     case B_utimes: case B_futimes: {
       struct timeval tv[2], *tp = nullptr;
       if (a[1]) {
-        int64_t v[4];
-        memcpy(v, gp<uint8_t>(a[1]), 32);
-        tv[0] = {v[0], static_cast<suseconds_t>(v[1])};
-        tv[1] = {v[2], static_cast<suseconds_t>(v[3])};
+        // Darwin's timeval: a 64-bit tv_sec, a 32-bit tv_usec and 4 bytes of padding, which
+        // callers leave as they find them (dpkg's had garbage there). Microseconds out of
+        // range are carried into the seconds, as XNU's TIMEVAL_TO_TIMESPEC does; Linux would
+        // refuse them.
+        if (!vm::range_in_guest(a[1], 32)) { *out = Sys::fail(d::EFAULT_); return true; }
+        const uint8_t* p = gp<uint8_t>(a[1]);
+        for (int i = 0; i < 2; ++i) {
+          int64_t sec;
+          int32_t usec;
+          memcpy(&sec, p + 16 * i, 8);
+          memcpy(&usec, p + 16 * i + 8, 4);
+          int64_t carry = usec / 1000000, rem = usec % 1000000;
+          if (rem < 0) { rem += 1000000; --carry; }
+          if (__builtin_add_overflow(sec, carry, &sec)) rem = carry > 0 ? 999999 : 0;
+          tv[i] = {static_cast<time_t>(sec), static_cast<suseconds_t>(rem)};
+        }
         tp = tv;
       }
       if (n == B_futimes) {

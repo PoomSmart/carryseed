@@ -77,6 +77,9 @@ gpu_host=$(sed -n 's/.*carryseed\.gpu=\([^ ]*\).*/\1/p' /proc/cmdline)
 # carryseed.args= (development, krun-vm's CARRYSEED_KERNEL_ARGS): more ikernel arguments, commas
 # between them.
 kernel_args=$(sed -n 's/.*carryseed\.args=\([^ ]*\).*/\1/p' /proc/cmdline | tr , ' ')
+# carryseed.packages= (krun-vm's CARRYSEED_PACKAGES, the Mac app's Settings): "sileo" or
+# "sileo,tweaks", the rootless packages docker/entrypoint.sh sets up.
+packages=$(sed -n 's/.*carryseed\.packages=\([a-z,]*\).*/\1/p' /proc/cmdline)
 exec >/dev/hvc0 2>&1
 log "Mounting writable directories"
 for dir in /run /tmp /var/tmp /var/log /root; do
@@ -132,6 +135,7 @@ esac
 mount -t ext4 /dev/vdb /data
 [ -z "$gpu_host" ] || export IDROID_GPU_HOST="$gpu_host"
 [ -z "$kernel_args" ] || export IDROID_ARGS="$kernel_args"
+[ -z "$packages" ] || export IDROID_PACKAGES="$packages"
 log "Starting vsock relay"
 /usr/bin/python3 -I /sbin/carryseed-vsock-relay 27042 27043 8080 27045 27046 &
 log "Starting Carryseed"

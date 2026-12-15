@@ -1437,6 +1437,14 @@ private let projectLinks: [(String, String)] = [
 private let appVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
 private let credits = "Based on iDroid. Thanks to its authors."
 
+// GET /api/packages (docker/web-panel.py): what iOS was started with.
+private struct PackagesState: Decodable {
+    let sileo: Bool
+    let tweaks: Bool
+    let error: String?
+    let safeMode: String?
+}
+
 @MainActor
 private final class SettingsTabs: NSTabViewController {
     override func tabView(_ tabView: NSTabView, didSelect tabViewItem: NSTabViewItem?) {
@@ -1482,6 +1490,11 @@ private final class Settings: NSObject {
     private let host = NSTextField(labelWithString: "")
     private let diskSize = NSTextField(labelWithString: "")
     private let reset = NSButton(title: "Reset iOS…", target: nil, action: nil)
+
+    private let sileo = NSButton(checkboxWithTitle: "Sileo", target: nil, action: nil)
+    private let tweaks = NSButton(checkboxWithTitle: "Tweaks", target: nil, action: nil)
+    private let packagesStatus = NSTextField(wrappingLabelWithString: "")
+    private let restartForPackages = NSButton(title: "Restart iOS", target: nil, action: nil)
 
     init(location: LocationSync, motion: MotionSensors) {
         self.motion = motion
@@ -1578,6 +1591,38 @@ private final class Settings: NSObject {
         placeStatus.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
         placeStatus.widthAnchor.constraint(equalToConstant: 270).isActive = true
         refreshLocation()
+
+        sileo.target = self
+        sileo.action = #selector(changeSileo)
+        sileo.toolTip = "The Sileo package manager and the Procursus packages, in /var/jb"
+        tweaks.target = self
+        tweaks.action = #selector(changeTweaks)
+        tweaks.toolTip = "Load the installed tweaks into SpringBoard and apps"
+        restartForPackages.target = self
+        restartForPackages.action = #selector(restartPackages)
+        let notes = [
+            "Sileo installs packages for rootless iOS from the Procursus, Chariz and Havoc repositories. The first start with it on downloads the Procursus bootstrap and Sileo (about 24 MB) from their projects.",
+            "Tweaks are other people's code, loaded into SpringBoard and apps. If SpringBoard keeps crashing with them, iOS starts without them until the next restart.",
+            "Turning either off keeps the installed packages. Changes apply when iOS restarts.",
+        ].map { text -> NSTextField in
+            let note = NSTextField(wrappingLabelWithString: text)
+            note.textColor = .secondaryLabelColor
+            note.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+            note.widthAnchor.constraint(equalToConstant: 300).isActive = true
+            return note
+        }
+        packagesStatus.font = .systemFont(ofSize: NSFont.smallSystemFontSize)
+        packagesStatus.widthAnchor.constraint(equalToConstant: 300).isActive = true
+        addTab("Packages", symbol: "shippingbox", content: grid([
+            [NSTextField(labelWithString: "Packages:"), sileo],
+            [NSGridCell.emptyContentView, notes[0]],
+            [NSTextField(labelWithString: "Injection:"), tweaks],
+            [NSGridCell.emptyContentView, notes[1]],
+            [NSGridCell.emptyContentView, notes[2]],
+            [NSGridCell.emptyContentView, packagesStatus],
+            [NSGridCell.emptyContentView, restartForPackages],
+        ]), height: 400)
+        refreshPackages()
 
         let name = NSTextField(labelWithString: "Carryseed")
         name.font = .systemFont(ofSize: 22, weight: .bold)
@@ -1739,9 +1784,79 @@ private final class Settings: NSObject {
         reset.isEnabled = exists && vm.state != "Stopping"
     }
 
+    // What the switches say, and what iOS was started with (GET /api/packages).
+    func refreshPackages() {
+        let defaults = UserDefaults.standard
+        sileo.state = defaults.bool(forKey: GuestVM.sileoKey) ? .on : .off
+        tweaks.state = sileo.state == .on && defaults.bool(forKey: GuestVM.tweaksKey) ? .on : .off
+        tweaks.isEnabled = sileo.state == .on
+        restartForPackages.isHidden = true
+        packagesStatus.textColor = .secondaryLabelColor
+        packagesStatus.stringValue = ""
+        guard let base = webPanelURL else { return }
+        let request = URLRequest(url: base.appendingPathComponent("api/packages"),
+                                 cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+        Task {
+            guard let (data, _) = try? await URLSession.shared.data(for: request),
+                  let state = try? JSONDecoder().decode(PackagesState.self, from: data) else { return }
+            let wanted = (sileo.state == .on, tweaks.state == .on)
+            if let error = state.error {
+                packagesStatus.textColor = .systemRed
+                packagesStatus.stringValue = "Sileo could not be set up: \(error)"
+            } else if state.safeMode != nil {
+                packagesStatus.textColor = .systemOrange
+                packagesStatus.stringValue = "Safe mode: SpringBoard is running without tweaks."
+            } else if (state.sileo, state.tweaks) != wanted {
+                packagesStatus.stringValue = "iOS is running with the previous choice; restart iOS to apply this one."
+                restartForPackages.isHidden = false
+            } else if state.sileo {
+                packagesStatus.stringValue = state.tweaks ? "Sileo is on, with tweaks." : "Sileo is on."
+            }
+        }
+    }
+
+    @objc private func changeSileo() {
+        if sileo.state == .on {
+            let alert = NSAlert()
+            alert.messageText = "Turn on Sileo?"
+            alert.informativeText = "The next start of iOS downloads the Procursus bootstrap and Sileo from their projects and installs them in /var/jb. Packages from Sileo's repositories are not Carryseed's and run with the rights their installers give them."
+            alert.addButton(withTitle: "Turn On")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { sileo.state = .off; return }
+        }
+        UserDefaults.standard.set(sileo.state == .on, forKey: GuestVM.sileoKey)
+        if sileo.state == .off { UserDefaults.standard.set(false, forKey: GuestVM.tweaksKey) }
+        refreshPackages()
+        offerRestart()
+    }
+
+    @objc private func changeTweaks() {
+        if tweaks.state == .on {
+            let alert = NSAlert()
+            alert.messageText = "Load tweaks into SpringBoard and apps?"
+            alert.informativeText = "Tweaks change how iOS and its apps behave, and a broken one can crash them. If SpringBoard crashes twice in a minute, iOS goes on without tweaks until it restarts, and Carryseed says which one it suspects."
+            alert.addButton(withTitle: "Load Tweaks")
+            alert.addButton(withTitle: "Cancel")
+            guard alert.runModal() == .alertFirstButtonReturn else { tweaks.state = .off; return }
+        }
+        UserDefaults.standard.set(tweaks.state == .on, forKey: GuestVM.tweaksKey)
+        refreshPackages()
+        offerRestart()
+    }
+
+    private func offerRestart() {
+        if vm.active { restartForPackages.isHidden = false }
+    }
+
+    @objc private func restartPackages() {
+        restartForPackages.isHidden = true
+        vm.restart()
+    }
+
     func show() {
         refreshCamera()
         refreshVM()
+        refreshPackages()
         window.makeKeyAndOrderFront(nil)
         request()
     }
@@ -2149,6 +2264,7 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
     private var showHUD = false
     private var pinchItem: NSMenuItem?
     private var settings: Settings?
+    private var safeModeWatch: Task<Void, Never>?
     private let hostDisplay = HostDisplay()
     private var started = false
     // `1`: start iOS at launch, as before 0.2.6, for scripts that drive the app.
@@ -2246,7 +2362,58 @@ private final class Application: NSObject, NSApplicationDelegate, NSWindowDelega
             panel.setVisible(false)
         }
         settings?.refreshVM()
+        settings?.refreshPackages()
+        watchSafeMode()
         present()
+    }
+
+    // With tweaks on, a notice when ikernel has started SpringBoard without them (safe mode,
+    // /private/var/idroid/safe-mode.txt), once a start of iOS.
+    private func watchSafeMode() {
+        guard vm.running, GuestVM.packages == "sileo,tweaks" else {
+            safeModeWatch?.cancel()
+            safeModeWatch = nil
+            return
+        }
+        guard safeModeWatch == nil else { return }
+        safeModeWatch = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(10))
+                guard let base = webPanelURL else { continue }
+                let request = URLRequest(url: base.appendingPathComponent("api/packages"),
+                                         cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3)
+                guard let (data, _) = try? await URLSession.shared.data(for: request),
+                      let state = try? JSONDecoder().decode(PackagesState.self, from: data),
+                      let report = state.safeMode, !Task.isCancelled else { continue }
+                self?.showSafeMode(report)
+                return
+            }
+        }
+    }
+
+    private func showSafeMode(_ report: String) {
+        var fields: [String: String] = [:]
+        for line in report.split(separator: "\n") {
+            let parts = line.split(separator: "=", maxSplits: 1)
+            if parts.count == 2 { fields[String(parts[0])] = String(parts[1]) }
+        }
+        let culprit = fields["culprit"].flatMap { $0 == "unknown" ? nil : $0 }
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "SpringBoard is running without tweaks"
+        var text = "SpringBoard crashed \(fields["crashes"] ?? "2") times with tweaks loaded, so iOS went on without them."
+        if let culprit {
+            text += fields["exact"] == "1" ? " The crash was in \(culprit)." : " The likeliest cause is \(culprit)."
+        }
+        text += " Remove or update the tweak in Sileo, then restart iOS to load tweaks again."
+        alert.informativeText = text
+        alert.addButton(withTitle: "OK")
+        alert.addButton(withTitle: "Restart iOS")
+        // A sheet, not a modal alert: it comes while iOS runs, and a modal one would hold up the
+        // main thread and with it the links to the VM until it is closed.
+        alert.beginSheetModal(for: window) { [vm] response in
+            if response == .alertSecondButtonReturn { vm.restart() }
+        }
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
