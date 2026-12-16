@@ -5,7 +5,7 @@
 // every boot where it is on). The first time, it downloads the two upstream archives, checked
 // against fixed SHA-256 sums, and unpacks them; after that it only refreshes what Carryseed
 // manages there (the helpers Sileo calls, the dpkg database's virtual packages, the tweak
-// directories), so what the user removed stays removed.
+// directories, libroot.dylib), so what the user removed stays removed.
 //
 //	fwprep jb -root DIR -cache DIR [-offline] [-roothide]
 //	fwprep jb -remove -root DIR -cache DIR
@@ -665,6 +665,15 @@ func jbRefresh(root, jb string) error {
 		for _, t := range targets {
 			wrappers[t] = client
 		}
+	}
+	// Tweaks resolve bootstrap paths through this. A packaged libroot would ask jailbreakd,
+	// which is not here, so the diversion keeps this copy.
+	if libroot, err := os.ReadFile(filepath.Join(root, "usr/libexec/libroot.dylib")); err == nil {
+		dest := filepath.Join(jb, "usr/lib/libroot.dylib")
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return err
+		}
+		wrappers[dest] = libroot
 	}
 	if err := jbDivert(jb, wrappers); err != nil {
 		return err

@@ -124,6 +124,10 @@ To erase all of iOS's data instead, use **Reset iOS…** in Settings.
   iPhone. Packages installed later bring no `.jbroot` links of their own, so `ikernel` answers a
   missing one inside that folder as a link to it. Sileo is registered from a copy in an app
   container whose `.jbroot` points back to the folder.
+- **Where tweaks find files.** Rootless tweaks ask `libroot` for the bootstrap path. Carryseed
+  installs `/var/jb/usr/lib/libroot.dylib`, which answers `/var/jb` (and leaves `/var/mobile`
+  alone). There is no jailbreakd to ask, and `/var/jb` is a directory, so the library is
+  Carryseed's. It is a dpkg diversion, like the stand-ins above.
 - **What the kernel adds.** `ikernel` runs `#!` scripts (dpkg's maintainer scripts), tells
   `installd` who is calling (`LOCAL_PEERPID`), gives `/var/jb/var/mobile` to the mobile user, puts
   `/var/jb` in the `PATH` and reports the switches as `kern.idroid.packages`.

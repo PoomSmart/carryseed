@@ -21,6 +21,13 @@ xcrun -sdk iphoneos clang -arch arm64e -miphoneos-version-min=27.0 -O1 -Wall \
 codesign -f -s - "$O/idroid-pkgclient" 2>/dev/null
 ls -l "$O/idroid-pkgclient"
 
+# Rootless tweaks dlopen this for the bootstrap path. fwprep jb copies it to /var/jb/usr/lib.
+xcrun -sdk iphoneos clang -arch arm64 -arch arm64e -miphoneos-version-min=15.0 -O2 -Wall -Wextra \
+  -fvisibility=hidden -dynamiclib -install_name @rpath/libroot.dylib \
+  guest/libroot/libroot.c -o "$O/libroot.dylib"
+codesign -f -s - "$O/libroot.dylib" 2>/dev/null
+ls -l "$O/libroot.dylib"
+
 # A foreground UIKit client for user-initiated text transfers. Install only on request.
 app="$O/clip/Payload/Clip.app"
 mkdir -p "$app"

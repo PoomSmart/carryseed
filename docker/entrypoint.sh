@@ -86,6 +86,13 @@ if [ -f /opt/idroid/guest/idroid-pkgclient ]; then
   chmod 755 "$ROOT_DIR/usr/libexec/idroid-pkgclient"
 fi
 
+# Before fwprep jb, so a rootless boot can copy it into /var/jb/usr/lib.
+if [ -f /opt/idroid/guest/libroot.dylib ]; then
+  mkdir -p "$ROOT_DIR/usr/libexec"
+  cp -f /opt/idroid/guest/libroot.dylib "$ROOT_DIR/usr/libexec/libroot.dylib"
+  chmod 755 "$ROOT_DIR/usr/libexec/libroot.dylib"
+fi
+
 if [ -f /opt/idroid/guest/iDroidAudio.driver/iDroidAudio ] && [ -f /opt/idroid/guest/iDroidAudio.driver/Info.plist ]; then
   HAL_DIR="$ROOT_DIR/Library/Audio/Plug-Ins/HAL/iDroidAudio.driver"
   mkdir -p "$HAL_DIR"

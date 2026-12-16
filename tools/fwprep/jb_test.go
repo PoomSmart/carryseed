@@ -130,6 +130,7 @@ func TestJBInstallAndRefresh(t *testing.T) {
 	fakeInputs(t, cache)
 	os.MkdirAll(filepath.Join(root, "usr/libexec"), 0o755)
 	os.WriteFile(filepath.Join(root, "usr/libexec/idroid-pkgclient"), []byte("CLIENT"), 0o755)
+	os.WriteFile(filepath.Join(root, "usr/libexec/libroot.dylib"), []byte("LIBROOT"), 0o755)
 
 	if err := jbInstallOrRefresh(root, cache, false); err != nil {
 		t.Fatal(err)
@@ -185,6 +186,12 @@ func TestJBInstallAndRefresh(t *testing.T) {
 	if got := read(t, filepath.Join(jb, "Applications/Sileo.app/giveMeRoot.distrib")); got != "stock" {
 		t.Fatalf("packaged giveMeRoot moved aside as %q", got)
 	}
+	if read(t, filepath.Join(jb, "usr/lib/libroot.dylib")) != "LIBROOT" {
+		t.Fatal("libroot.dylib missing")
+	}
+	if want := "/var/jb/usr/lib/libroot.dylib\n/var/jb/usr/lib/libroot.dylib.distrib\n:\n"; !strings.Contains(div, want) {
+		t.Fatalf("no diversion for libroot in %q", div)
+	}
 	if l, _ := os.Readlink(filepath.Join(jb, "Library/MobileSubstrate/DynamicLibraries")); l != "/var/jb/usr/lib/TweakInject" {
 		t.Fatalf("DynamicLibraries -> %q", l)
 	}
@@ -220,6 +227,12 @@ func TestJBInstallAndRefresh(t *testing.T) {
 	}
 	if got := read(t, filepath.Join(jb, "Library/dpkg/diversions")); strings.Count(got, "/var/jb/usr/bin/uicache\n") != 1 {
 		t.Fatalf("diversion added twice: %q", got)
+	}
+	if strings.Count(read(t, filepath.Join(jb, "Library/dpkg/diversions")), "/var/jb/usr/lib/libroot.dylib\n") != 1 {
+		t.Fatal("libroot diversion added twice")
+	}
+	if read(t, filepath.Join(jb, "usr/lib/libroot.dylib")) != "LIBROOT" {
+		t.Fatal("libroot.dylib was dropped on refresh")
 	}
 }
 
