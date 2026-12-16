@@ -24,6 +24,7 @@
 namespace idroid { extern char g_exe_path[1024]; }
 namespace idroid::trap {
 Sys resolve4(const uint64_t* a);
+Sys dnsquery(const uint64_t* a);
 Sys net_mib(const int* name, unsigned n, uint64_t oldp, uint64_t oldlenp);
 namespace {
 
@@ -306,9 +307,11 @@ constexpr int kDynBase = 0x2000;  // OIDs {kDynBase + index} for these
 constexpr char kIfCountName[] = "net.link.generic.system.ifcount";
 constexpr int kIfCountOid[] = {4, 18, 0, 1, 1};  // Darwin net/if_mib.h
 constexpr int kResolve4Oid = 0x1fff;  // net.idroid.resolve4 (bypassing g_dyn)
+constexpr int kDnsQueryOid = 0x1ffd;  // net.idroid.dnsquery (bypassing g_dyn)
 constexpr int kProcCpuType = 0x1ffe;  // sysctl.proc_cputype, optionally followed by a guest PID
 constexpr char kProcCpuTypeName[] = "sysctl.proc_cputype";
 constexpr char kResolve4Name[] = "net.idroid.resolve4";
+constexpr char kDnsQueryName[] = "net.idroid.dnsquery";
 
 Sys read_proc_cputype(int32_t target, uint64_t oldp, uint64_t oldlenp, uint64_t newp) {
   if (newp) return Sys::fail(d::EPERM_);
@@ -460,8 +463,9 @@ Sys sysctl(Ctx&, const uint64_t* a) {
       if (cap < size) return Sys::fail(d::ENOMEM_);
       return copy_out(a[2], kIfCountOid, size) ? Sys::ok() : Sys::fail(d::EFAULT_);
     }
-    if (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl)) {
-      int oid = kResolve4Oid;
+    bool dnsquery_name = nl == sizeof(kDnsQueryName) - 1 && !memcmp(nm, kDnsQueryName, nl);
+    if (dnsquery_name || (nl == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, nl))) {
+      int oid = dnsquery_name ? kDnsQueryOid : kResolve4Oid;
       memcpy(reinterpret_cast<void*>(a[2]), &oid, 4);
       uint64_t l = 4;
       memcpy(reinterpret_cast<void*>(a[3]), &l, 8);
@@ -500,6 +504,7 @@ Sys sysctl(Ctx&, const uint64_t* a) {
     return Sys::ok();
   }
   if (n == 1 && name[0] == kResolve4Oid) return resolve4(a);
+  if (n == 1 && name[0] == kDnsQueryOid) return dnsquery(a);
   if ((n == 1 || n == 2) && name[0] == kProcCpuType)
     return read_proc_cputype(n == 2 ? name[1] : proc::self_pid(), a[2], a[3], a[4]);
   if (n == 1 && name[0] >= kDynBase && name[0] < kDynBase + g_ndyn) {
@@ -540,6 +545,7 @@ Sys sysctlbyname(Ctx&, const uint64_t* a) {
   if (a[1] == sizeof(kIfCountName) - 1 && !memcmp(nm, kIfCountName, a[1]))
     return net_mib(kIfCountOid, 5, a[2], a[3]);
   if (a[1] == sizeof(kResolve4Name) - 1 && !memcmp(nm, kResolve4Name, a[1])) return resolve4(a);
+  if (a[1] == sizeof(kDnsQueryName) - 1 && !memcmp(nm, kDnsQueryName, a[1])) return dnsquery(a);
   if (a[1] == sizeof(kProcCpuTypeName) - 1 && !memcmp(nm, kProcCpuTypeName, a[1]))
     return read_proc_cputype(proc::self_pid(), a[2], a[3], a[4]);
   const Entry* e = by_name(nm, a[1]);

@@ -113,10 +113,14 @@ static void answer(xpc_connection_t peer, xpc_object_t request) {
   });
 }
 
-// DNS queries (RFC 1035) on 127.0.0.1:53, for mDNSResponder: an A question is answered from
-// Android's resolver, any other with no records (IPv4 only, as Network.framework's answers).
+// DNS queries (RFC 1035) on 127.0.0.1:53, for mDNSResponder and libresolv: an A question is
+// answered from the host's resolver (net.idroid.resolve4). AAAA, SVCB and HTTPS get no records
+// (IPv4 only, as Network.framework's answers: their addresses and QUIC hints would lead to
+// paths the guest does not have). Any other question (SRV, TXT, MX, ...) goes to the host's
+// DNS servers as asked, and their reply comes back as it is (net.idroid.dnsquery).
 // The kernel keeps the port to iDroid (a local socket in the app's own directory).
-enum { kDnsHeader = 12, kDnsMax = 512, kDnsTtl = 60 };
+enum { kDnsHeader = 12, kDnsMax = 512, kDnsTtl = 60, kDnsForwardMax = 4096 };
+
 
 struct Query {
   int fd;
@@ -125,6 +129,16 @@ struct Query {
   size_t len;
   uint8_t packet[kDnsMax + 1];  // distinguish an oversized datagram from an exact fit
 };
+
+// The host's DNS servers' reply to the query; 1 where it was sent.
+static int forward(struct Query* q) {
+  uint8_t reply[kDnsForwardMax];
+  size_t size = sizeof reply;
+  if (sysctlbyname("net.idroid.dnsquery", reply, &size, q->packet, q->len) != 0) return 0;
+  if (size < kDnsHeader || size > sizeof reply || reply[0] != q->packet[0] || reply[1] != q->packet[1]) return 0;
+  sendto(q->fd, reply, size, 0, (struct sockaddr*)&q->from, q->from_len);
+  return 1;
+}
 
 static void reply(struct Query* q) {
   const uint8_t* p = q->packet;
@@ -165,6 +179,10 @@ static void reply(struct Query* q) {
   size_t len = rcode ? kDnsHeader : (size_t)qend;
   uint16_t type = rcode ? 0 : (uint16_t)(p[at + 1] << 8 | p[at + 2]);
   uint16_t qclass = rcode ? 0 : (uint16_t)(p[at + 3] << 8 | p[at + 4]);
+  if (!rcode && type != 1 && type != 28 && type != 64 && type != 65) {
+    if (forward(q)) return;
+    out[3] = 0x80 | 2;  // SERVFAIL: no server answered, so the name is not known to be empty
+  }
   if (!rcode && type == 1 && qclass == 1 && name_len) {
     uint32_t addresses[16];
     size_t size = sizeof addresses;

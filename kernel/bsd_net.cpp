@@ -1634,28 +1634,14 @@ Sys necp_action(const uint64_t* a) {
   state.sync(fd);
   return result;
 }
-// Minimal RFC 1035 IPv4 A-record resolver against /etc/resolv.conf for plain Linux hosts
-// (where Android's /dev/socket/dnsproxyd does not exist and static glibc NSS is unavailable).
-void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len) {
-  // A fully qualified name can have a final dot after its 253 characters.
-  if (name_len && name[name_len - 1] == '.') --name_len;
-  if (cap < 4 || name_len == 0 || name_len > 253) return;
-  char host[256];
-  memcpy(host, name, name_len);
-  host[name_len] = 0;
-  in_addr literal{};
-  if (inet_pton(AF_INET, host, &literal) == 1) {
-    memcpy(out, &literal, 4);
-    *len = 4;
-    return;
-  }
 
-  struct Nameserver {
-    sockaddr_storage addr{};
-    socklen_t len = 0;
-    int family = AF_UNSPEC;
-  };
-  Nameserver servers[4];
+// The DNS servers to ask: the app's published ones, then /etc/resolv.conf's.
+struct Nameserver {
+  sockaddr_storage addr{};
+  socklen_t len = 0;
+  int family = AF_UNSPEC;
+};
+int dns_servers(Nameserver (&servers)[4]) {
   int nservers = 0;
   auto add_server = [&](const char* ip_in) {
     if (nservers >= 4) return;
@@ -1716,6 +1702,27 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     }
     fclose(f);
   }
+  return nservers;
+}
+
+// Minimal RFC 1035 IPv4 A-record resolver against /etc/resolv.conf for plain Linux hosts
+// (where Android's /dev/socket/dnsproxyd does not exist and static glibc NSS is unavailable).
+void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t cap, size_t* len) {
+  // A fully qualified name can have a final dot after its 253 characters.
+  if (name_len && name[name_len - 1] == '.') --name_len;
+  if (cap < 4 || name_len == 0 || name_len > 253) return;
+  char host[256];
+  memcpy(host, name, name_len);
+  host[name_len] = 0;
+  in_addr literal{};
+  if (inet_pton(AF_INET, host, &literal) == 1) {
+    memcpy(out, &literal, 4);
+    *len = 4;
+    return;
+  }
+
+  Nameserver servers[4];
+  int nservers = dns_servers(servers);
   if (nservers == 0) return;
 
   uint8_t pkt[512];
@@ -1813,7 +1820,63 @@ void resolve4_linux_dns(const char* name, size_t name_len, uint8_t* out, size_t 
     }
   }
 }
+
+// One DNS query as the guest made it, to the servers above in turn; the first reply to it
+// (its id, a response) is the answer, whatever its code, except a server failure while
+// another server is left to ask. Its length, or 0 where no server answered.
+size_t dns_forward(const uint8_t* query, size_t qlen, uint8_t* reply, size_t cap) {
+  Nameserver servers[4];
+  int nservers = dns_servers(servers);
+  size_t got = 0;
+  for (int s = 0; s < nservers; ++s) {
+    int fd = socket(servers[s].family, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) continue;
+    timeval tv{3, 0};
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+    ssize_t r = -1;
+    if (connect(fd, reinterpret_cast<const sockaddr*>(&servers[s].addr), servers[s].len) == 0 &&
+        send(fd, query, qlen, MSG_NOSIGNAL) == static_cast<ssize_t>(qlen)) {
+      // A late answer to an earlier query on a reused port is not this one's.
+      for (int tries = 0; tries < 8; ++tries) {
+        r = recv(fd, reply, cap, 0);
+        if (r < 0 || (r >= 12 && reply[0] == query[0] && reply[1] == query[1] && (reply[2] & 0x80))) break;
+        r = -1;
+      }
+    }
+    close(fd);
+    if (r < 12) continue;
+    got = static_cast<size_t>(r);
+    if ((reply[3] & 0x0f) != 2) break;  // SERVFAIL: another server may do better
+  }
+  return got;
+}
 }  // namespace
+
+// net.idroid.dnsquery: the new value is a DNS query packet, the old one its reply from the
+// host's DNS servers (dns_forward). The guest's resolver (guest/dns/idroid-dns.c) passes on
+// what the IPv4 path does not answer: SRV, TXT, MX and the like. ETIMEDOUT where no server
+// replied; ENOMEM, with the length needed, where the reply does not fit.
+Sys dnsquery(const uint64_t* a) {
+  constexpr size_t kMax = 4096;
+  if (!a[4] || a[5] < 12 || a[5] > kMax || !a[3]) return Sys::fail(d::EINVAL_);
+  if (!vm::range_in_guest(a[4], a[5]) || !vm::range_in_guest(a[3], sizeof(size_t)))
+    return Sys::fail(d::EFAULT_);
+  uint8_t query[kMax];
+  memcpy(query, gp<uint8_t>(a[4]), a[5]);
+  // A standard query (QR 0, opcode 0) with one question.
+  if ((query[2] & 0xf8) || query[4] || query[5] != 1) return Sys::fail(d::EINVAL_);
+  auto* len = gp<size_t>(a[3]);
+  size_t cap = *len;
+  uint8_t reply[kMax];
+  size_t n = dns_forward(query, a[5], reply, sizeof reply);
+  if (!n) return Sys::fail(d::ETIMEDOUT_);
+  *len = n;
+  if (n > cap) return Sys::fail(d::ENOMEM_);
+  if (!a[2] || !vm::range_in_guest(a[2], n)) return Sys::fail(d::EFAULT_);
+  memcpy(gp<uint8_t>(a[2]), reply, n);
+  return Sys::ok();
+}
 
 bool net_loopback(const sockaddr_storage& addr) { return loopback(addr); }
 
