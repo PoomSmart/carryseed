@@ -64,6 +64,22 @@ class SetupTests(unittest.TestCase):
                 dict(done=10, total=10, detail="system"),
             ])
 
+    def test_tail_range_is_explicit(self):
+        spec = importlib.util.spec_from_file_location("fetch", Path(__file__).with_name("fetch-firmware.py"))
+        fetch = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(fetch)
+        probe = io.BytesIO(b"P")
+        probe.status = 206
+        probe.headers = {"Content-Range": "bytes 0-0/1000"}
+        tail = io.BytesIO(b"Z" * 10)
+        tail.status = 206
+        tail.headers = {"Content-Range": "bytes 990-999/1000"}
+        with patch.object(fetch.urllib.request, "urlopen", side_effect=[probe, tail]) as request:
+            data = fetch.http_range("https://example.invalid/os.ipsw", 0, tail=10)
+        self.assertEqual(data, b"Z" * 10)
+        ranges = [call.args[0].get_header("Range") for call in request.call_args_list]
+        self.assertEqual(ranges, ["bytes=0-0", "bytes=990-999"])
+
     def test_setup(self):
         bridge = panel.PanelBridge("127.0.0.1", 27042)
         handler = panel.make_handler(bridge, None)

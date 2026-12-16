@@ -64,8 +64,21 @@ def parse_content_range(resp) -> tuple[int, int, int | None]:
 
 def http_range(url: str, start: int, end: int | None = None, tail: int | None = None) -> bytes:
     if tail is not None:
-        hdr = f"bytes=-{tail}"
-        max_bytes = tail
+        # updates.cdn-apple.com is Fastly, which answers suffix ranges
+        # (bytes=-N) with 501 Unsupported client range.
+        probe = urllib.request.Request(
+            url,
+            headers={"Range": "bytes=0-0", "User-Agent": "iDroid-docker/1.0"},
+        )
+        with urllib.request.urlopen(probe, timeout=60) as resp:
+            _, _, total = parse_content_range(resp)
+            resp.read(1)
+        if total is None or total <= 0:
+            raise RuntimeError(f"server did not report object size for {url}")
+        start = max(0, total - tail)
+        end = total - 1
+        hdr = f"bytes={start}-{end}"
+        max_bytes = end - start + 1
     elif end is not None:
         if end < start:
             raise ValueError(f"invalid range {start}-{end}")
