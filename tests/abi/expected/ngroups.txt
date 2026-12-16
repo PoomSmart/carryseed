@@ -1,0 +1,6 @@
+sysctl.kern_ngroups: r=0 size=4 value=16
+sysctlbyname.kern_ngroups: r=0 size=4 value=16
+sysconf.ngroups_max: 16 errno=0
+getgroups.count: at least one
+getgroups.fill: the count
+end: reached

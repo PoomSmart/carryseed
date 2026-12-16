@@ -170,6 +170,10 @@ func TestJBInstallAndRefresh(t *testing.T) {
 	if !strings.Contains(read(t, filepath.Join(jb, "usr/bin/uicache")), "iDroidInbox/.wake") {
 		t.Fatal("uicache stand-in missing")
 	}
+	if !strings.Contains(read(t, filepath.Join(jb, "etc/zshenv")), "/var/jb/usr/bin:/var/jb/bin") {
+		t.Fatal("zshenv missing")
+	}
+	os.WriteFile(filepath.Join(jb, "etc/zshenv"), []byte("mine\n"), 0o644)
 	// Each stand-in is diverted, so a package upgrade installs its copy beside it.
 	div := read(t, filepath.Join(jb, "Library/dpkg/diversions"))
 	for _, p := range []string{"usr/bin/uicache", "usr/bin/sbreload", "usr/bin/ldrestart", "sbin/reboot",
@@ -210,6 +214,9 @@ func TestJBInstallAndRefresh(t *testing.T) {
 	again := read(t, filepath.Join(jb, "Library/dpkg/status"))
 	if strings.Count(again, "Package: firmware\n") != 1 {
 		t.Fatal("virtual package added twice")
+	}
+	if read(t, filepath.Join(jb, "etc/zshenv")) != "mine\n" {
+		t.Fatal("the user's zshenv was replaced")
 	}
 	if got := read(t, filepath.Join(jb, "Library/dpkg/diversions")); strings.Count(got, "/var/jb/usr/bin/uicache\n") != 1 {
 		t.Fatalf("diversion added twice: %q", got)

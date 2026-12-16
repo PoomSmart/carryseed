@@ -78,6 +78,9 @@ const Entry kEntries[] = {
     {"kern.securelevel", {1, 9}, [] { return i32(0); }},
     {"kern.hostname", {1, 10}, [] { return str(loader::is_macos() ? "Mac" : identity::get().hostname); }},
     {"kern.hostid", {1, 11}, [] { return i32(0); }},
+    // NGROUPS_MAX. Darwin's sysconf(_SC_NGROUPS_MAX) reads it; apt sizes a group list with that
+    // before it drops to _apt, and crashed (new gid_t[-1]) while the sysctl failed.
+    {"kern.ngroups", {1, 18}, [] { return i32(16); }},
     {"kern.boottime", {1, 21}, [] { return Value{T::kOpaque, nullptr, 0, &g_boottime, 16}; }},
     {"kern.waketime", {0}, [] { return Value{T::kOpaque, nullptr, 0, &kZeroTimeval, 16}; }},
     {"kern.maxfilesperproc", {1, 29}, [] { return i32(10240); }},

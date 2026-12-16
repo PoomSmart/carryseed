@@ -455,6 +455,7 @@ M1–M4 的成果：Mac 上以 CPU 渲染运行，原生窗口、触控、键盘
 - [x] 许可证：Sileo、Procursus 与各包都在用户打开开关时从上游下载，二进制不进仓库也不进 App；默认源只有 Procursus、Chariz、Havoc（与 #2113 相同）。
 - [x] 验收（真正的 Carryseed.app，数据盘用 APFS 克隆）：Sileo 打开、Featured 加载；装 `tree`、`debianutils` 5.17→5.19 与 `uikittools` 升级、卸载 `tree`；加 ElleKit 源与 0xilis 源，装 ElleKit 1.2 与 Dotless，Sileo 的 Reboot Device 后主屏页点消失（SpringBoard 映射里有注入库），关掉注入冷启动后页点回来、映射里没有；故意崩溃的插件触发安全模式并点名；关掉 Sileo 冷启动，没有 `pkgd.sock`、dpkg status 的 SHA-256 不变、SpringBoard 不注入。
 - [x] 回归（开关默认关）：49 个系统 App 都打开、无崩溃；Reddit、Runestone、Obsidian、X 四个 IPA 装上并打开。NewTerm 3 beta 能开 zsh（#2113 里的 `Exec format error` 这里没有）。
+- [x] 另修：ikernel 加 `kern.ngroups`（16，与 XNU 一致，新 ABI 测试 `tests/abi/ngroups.c`）。Darwin 的 `sysconf(_SC_NGROUPS_MAX)` 读它，apt 降权到 `_apt` 前用它分配组列表，之前 sysctl 失败让 apt 崩溃（`std::bad_alloc`）；Sileo 传 `APT::Sandbox::User=root` 所以没碰到，命令行 apt 会。fwprep 写 `/var/jb/etc/zshenv`（没有包拥有它，用户改过的不动）：App 继承的 PATH 没有 `/var/jb`，zsh 首次设置脚本先于 zprofile 运行，找不到 `rm`。
 
 ### 之后（待定）：roothide 方式
 

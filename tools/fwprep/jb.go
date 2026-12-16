@@ -560,6 +560,10 @@ func jbRefresh(root, jb string) error {
 		return err
 	}
 
+	if err := jbZshenv(jb); err != nil {
+		return err
+	}
+
 	usrBin, sbin := filepath.Join(jb, "usr/bin"), filepath.Join(jb, "sbin")
 	for _, d := range []string{usrBin, sbin} {
 		if err := os.MkdirAll(d, 0o755); err != nil {
@@ -602,6 +606,28 @@ func jbRefresh(root, jb string) error {
 		}
 	}
 	return nil
+}
+
+// Apps start with iOS's own PATH, which has no /var/jb, and a terminal (NewTerm's login -p)
+// keeps it. zsh reads /var/jb/etc/zprofile, which adds the rootless directories, only after
+// its first-run setup, which then finds no rm. zshenv comes first. No package ships one; a
+// user's own is left alone.
+const jbZshenvText = `# Carryseed: apps start with iOS's PATH, which has no /var/jb (zprofile adds it, later).
+case ":$PATH:" in
+  *:/var/jb/usr/bin:*) ;;
+  *) export PATH="/var/jb/usr/local/bin:/var/jb/usr/bin:/var/jb/bin:/var/jb/usr/sbin:/var/jb/sbin:$PATH" ;;
+esac
+`
+
+func jbZshenv(jb string) error {
+	p := filepath.Join(jb, "etc/zshenv")
+	if !isDir(filepath.Dir(p)) {
+		return nil
+	}
+	if _, err := os.Lstat(p); !os.IsNotExist(err) {
+		return err
+	}
+	return jbWriteAtomic(p, []byte(jbZshenvText), 0o644)
 }
 
 // jbDivert registers a local dpkg diversion for each stand-in, so a package that ships the

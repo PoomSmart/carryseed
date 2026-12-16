@@ -56,9 +56,9 @@ Also known:
 - No Apple Account sign-in: App Store purchases, iCloud, FaceTime and iMessage do not work.
 - Encrypted App Store apps do not run; install unencrypted `.ipa` files. Since 0.2.9 Carryseed
   says so and does not install them.
-- Sileo and tweaks (Settings > Packages, since 0.4): NewTerm 3 (beta, from Chariz) opens a zsh
-  shell (on iDroid#2113 it stopped with `Exec format error`). On its first start zsh's setup
-  script says `command not found: rm`; run `touch ~/.zshrc` once at the prompt, as it suggests.
+- iOS's DNS answers only IPv4 addresses (A records): a lookup of any other record (SRV, TXT,
+  MX) finds nothing, even where one exists. Apps reach sites by name as usual; apt and Sileo
+  look for SRV records first and go on without them.
 
 The rest of this file is iDroid's, about its Android app.
 
